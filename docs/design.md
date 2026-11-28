@@ -293,9 +293,13 @@ failures, and when to stop after a safety abort exist once rather than twice.
 ### Key design decision: capability probing over version checks
 
 Every version-dependent decision routes through `capabilities.detect()`, which asks the
-installed PyIceberg structurally (does this function exist, what does this signature
-accept). This is not defensiveness — three of the seven probes flip between 0.11.1 and
-unreleased `main`, so a version comparison would need hand-revisiting on each release. On a
+installed PyIceberg what it can do: structurally where a name settles it (does this function
+exist, what does this signature accept), and by performing the operation where it does not.
+This is not defensiveness — three of the seven probes there were at the time flipped between
+0.11.1 and 0.12, so a version comparison would need hand-revisiting on each release. The
+maintenance fork and stock 0.12.0 both report `0.12.0` and still differ; the README's
+[probe table](../README.md#capability-detection-not-version-checks) lists every probe and
+both builds' answers, and `tests/test_docs.py` checks it. On a
 0.12 build the tool will automatically use PyIceberg's native streaming writes, and manifest
 pruning becomes both available and safe, because the pruning and the predicate derivation it
 requires land together.
