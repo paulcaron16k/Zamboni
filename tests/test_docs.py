@@ -481,6 +481,46 @@ def test_every_extra_the_readme_names_exists():
     )
 
 
+def test_the_readme_probe_table_is_what_doctor_reports():
+    """#312: the table said "eight probes" and "on a checkout of this
+    repository" long after `doctor` printed twelve, and one answer was wrong.
+
+    Rows are held to `PROBE_LABELS`, the labels `doctor` prints, in its order,
+    in both directions. Answers depend on the installed build, so the column
+    checked is the one for the build this run declares: the fork on a
+    checkout, stock on CI's consumer job (`ZAMBONI_EXPECT_BUILD=stock`). Each
+    column is compared with `detect()`, not with a literal.
+    """
+    from tests.conftest import library_honours_spec_expected
+    from zamboni.capabilities import PROBE_LABELS, detect
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    heading = "## Capability detection, not version checks"
+    assert heading in readme, f"README lost {heading!r}; this check has no table to read"
+    section = readme.split(f"\n{heading}\n", 1)[1].split("\n## ", 1)[0]
+    rows = [
+        [cell.strip() for cell in line.strip().strip("|").split("|")]
+        for line in section.splitlines()
+        if line.startswith("| `")
+    ]
+    assert rows, "the probe table has no rows; it lost its first column"
+
+    assert [row[0].strip("`") for row in rows] == [label for label, _ in PROBE_LABELS], (
+        "the README's probe rows are not doctor's labels, in doctor's order"
+    )
+
+    column = 2 if library_honours_spec_expected() else 3
+    build = "fork" if column == 2 else "stock"
+    caps = detect()
+    documented = {row[0].strip("`"): row[column] for row in rows}
+    wrong = {
+        label: (documented[label], getattr(caps, name))
+        for label, name in PROBE_LABELS
+        if documented[label] != ("yes" if getattr(caps, name) else "no")
+    }
+    assert not wrong, f"the README's {build} column disagrees with this build: {wrong}"
+
+
 def test_the_dev_stack_warehouse_is_the_combination_its_readme_claims():
     """dev-stack/README.md says this warehouse has STS *and* signing enabled.
 

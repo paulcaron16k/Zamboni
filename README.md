@@ -1063,33 +1063,45 @@ see [Capability detection](#capability-detection-not-version-checks).
 
 ## Capability detection, not version checks
 
-Every version-dependent decision routes through `capabilities.detect()`, which probes the
-installed PyIceberg structurally — does this function exist, what does this signature
-accept, what does this source say. `zamboni doctor` prints the result.
+Every version-dependent decision routes through `capabilities.detect()`, which asks the
+installed PyIceberg what it can do. Some probes are structural (does this function exist,
+what does this signature accept); where a name cannot settle the question, the probe
+performs the operation and checks the result. `zamboni doctor` prints every answer.
 
-This is not defensive over-engineering; it is the shape of the problem. Eight probes, and
-`zamboni doctor` on a checkout of this repository reports:
+This is not defensive over-engineering; it is the shape of the problem. Each row below
+uses the label `zamboni doctor` prints. The two columns are what it reports on the
+maintenance fork this repository pins and on stock PyIceberg 0.12.0 from PyPI, which a
+`pip install iceberg-zamboni` gets:
 
-| Probe | Answer |
-|---|---|
-| `operation` injectable into `_SnapshotProducer` | yes |
-| `update_snapshot_summaries` accepts `REPLACE` | no |
-| `_dataframe_to_data_files` takes a `RecordBatchReader` | yes |
-| `_existing_manifests` prunes by predicate | yes |
-| producer derives the delete predicate | yes |
-| added files honour their own partition spec | yes |
-| equality deletes readable | no |
-| delete manifests writable | yes |
+| Probe | What it asks | Fork | Stock |
+|---|---|---|---|
+| `operation injectable` | `_SnapshotProducer` takes the snapshot operation, so a compaction can be labelled `replace` | yes | yes |
+| `REPLACE summary native` | `update_snapshot_summaries` accepts `REPLACE`; no is why `_ReplaceFiles` exists | no | no |
+| `streaming writes` | `_dataframe_to_data_files` takes a `RecordBatchReader` and bin-packs the stream itself | yes | yes |
+| `manifest predicate pruning` | `_OverwriteFiles._existing_manifests` prunes manifests by a partition predicate | yes | yes |
+| `derives delete predicate` | an overwrite on a transformed partition kept the right rows (performed, not inspected) | yes | yes |
+| `added files honour their spec` | an added data file is written under its own partition spec, which partition evolution needs | yes | no |
+| `rewrite ignores unrelated append` | a rewrite commits over a concurrent append to a partition it never touched | yes | no |
+| `equality deletes readable` | scan planning can apply equality deletes | no | no |
+| `delete manifests writable` | a manifest written as a delete manifest reads back labelled as one | yes | no |
+| `S3 signer registered once` | every S3 filesystem keeps its own request signer, rather than sharing one | yes | no |
+| `S3 signing overlaps` | a signer waiting on its endpoint leaves fsspec's event loop free to sign another request | yes | no |
+| `library string bounds encodable` | a truncated string upper bound is rounded past the surrogate block, so it can be serialized | yes | no |
 
 Run it yourself rather than trusting the table — that is the point of the command.
+`tests/test_docs.py` holds the table to `doctor`'s labels and checks the column for
+the build it runs on, so CI checks the fork column and, in the consumer job, the stock one.
 
-**Two installs of the same declared range differ here.** On stock PyIceberg 0.12 from PyPI,
-`added files honour their own partition spec` is **no**; it is yes only on the maintenance
-fork. No version number distinguishes those two, which is the argument for probes in one
-line. `equality deletes readable` is why equality-delete tables stay blocked for local
-compaction, and lifts on its own the day upstream reads them. `delete manifests writable`
-is **no** on stock 0.12 and yes on the fork, but `remove-dangling-deletes` drops whole
-delete manifests on both: splitting one is #9, not yet written.
+**Two installs of the same declared range differ here.** Both report `pyiceberg 0.12.0`;
+no version number tells them apart, which is the argument for probes in one line. Where
+stock answers no on `added files honour their spec`, `rewrite ignores unrelated append`,
+both S3 signing rows and `library string bounds encodable`, Zamboni supplies the
+behaviour itself, and each of those fallbacks stands down on a library that already has
+it. `equality deletes readable` is no on
+both, which is why equality-delete tables stay blocked for local compaction. `delete
+manifests writable` changes only the reason `remove-dangling-deletes` gives for dropping
+whole delete manifests: it does so on both builds, because splitting one is #9, not yet
+written.
 
 The probes also gate safety. `manifest_pruning_is_safe` requires the delete-predicate
 derivation whenever predicate pruning is on; a build with pruning and no derivation would

@@ -177,6 +177,15 @@ Two categories beyond the usual set, because this tool deletes files:
 
 ### Fixed
 
+- **The README's probe table is what `zamboni doctor` reports** (#312). It
+  said there were eight probes, on "a checkout of this repository"; `doctor`
+  prints twelve, four were missing, and the labels did not match doctor's.
+  It now has one row per probe under doctor's own label, with the answers on
+  the maintenance fork and on stock PyIceberg 0.12.0 side by side, measured
+  on both. `tests/test_docs.py` holds the rows to `capabilities.PROBE_LABELS`,
+  which `doctor` prints from, and checks the column for the build it runs on,
+  so CI checks both. design.md's "structurally" and "seven probes" were
+  corrected the same way.
 - **`zamboni engines` no longer claims `remove-dangling-deletes` rewrites a
   partially dangling delete manifest** (#310). On a PyIceberg that can write a
   delete manifest -- the maintenance fork -- the operation was declared FULL,

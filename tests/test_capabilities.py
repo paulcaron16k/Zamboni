@@ -307,6 +307,19 @@ def test_describe_lists_every_probe():
         assert label in text
 
 
+def test_every_probe_has_exactly_one_label():
+    """`PROBE_LABELS` is what `doctor` prints and what the README's table is
+    checked against (#312), so a probe missing from it would be missing from
+    both, silently."""
+    from zamboni.capabilities import PROBE_LABELS, PyIcebergCapabilities
+
+    probes = [f.name for f in dataclasses.fields(PyIcebergCapabilities) if f.type in (bool, "bool")]
+    named = [name for _, name in PROBE_LABELS]
+
+    assert sorted(named) == sorted(probes)
+    assert len({label for label, _ in PROBE_LABELS}) == len(PROBE_LABELS)
+
+
 def test_equality_delete_blocker_follows_the_capability(session, unpartitioned, monkeypatch):
     """When a build can read equality deletes, their presence stops being a blocker."""
     import zamboni.profile as profile_module

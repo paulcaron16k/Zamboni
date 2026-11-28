@@ -289,23 +289,32 @@ class PyIcebergCapabilities:
         return None
 
     def describe(self) -> str:
-        rows = [
-            ("pyiceberg", self.version),
-            ("operation injectable", self.operation_is_injectable),
-            ("REPLACE summary native", self.replace_summary_supported),
-            ("streaming writes", self.streaming_write_supported),
-            ("manifest predicate pruning", self.prunes_manifests_by_predicate),
-            ("derives delete predicate", self.derives_delete_predicate),
-            ("  established by", self.pruning_evidence),
-            ("added files honour their spec", self.added_files_honour_spec),
-            ("rewrite ignores unrelated append", self.rewrite_ignores_unrelated_append),
-            ("equality deletes readable", self.equality_deletes_readable),
-            ("delete manifests writable", self.delete_manifests_writable),
-            ("S3 signer registered once", self.s3_signer_registered_once),
-            ("S3 signing overlaps", self.s3_signing_overlaps),
-            ("library string bounds encodable", self.string_upper_bounds_encodable),
-        ]
+        rows: list[tuple[str, object]] = [("pyiceberg", self.version)]
+        for label, name in PROBE_LABELS:
+            rows.append((label, getattr(self, name)))
+            if name == "derives_delete_predicate":
+                rows.append(("  established by", self.pruning_evidence))
         return "\n".join(f"  {name:<28} {value}" for name, value in rows)
+
+
+#: What ``zamboni doctor`` calls each probe, in the order it prints them: one
+#: row per boolean field of :class:`PyIcebergCapabilities`. The README's probe
+#: table uses these labels and ``tests/test_docs.py`` holds it to them (#312),
+#: so a probe added here without a README row fails there.
+PROBE_LABELS: tuple[tuple[str, str], ...] = (
+    ("operation injectable", "operation_is_injectable"),
+    ("REPLACE summary native", "replace_summary_supported"),
+    ("streaming writes", "streaming_write_supported"),
+    ("manifest predicate pruning", "prunes_manifests_by_predicate"),
+    ("derives delete predicate", "derives_delete_predicate"),
+    ("added files honour their spec", "added_files_honour_spec"),
+    ("rewrite ignores unrelated append", "rewrite_ignores_unrelated_append"),
+    ("equality deletes readable", "equality_deletes_readable"),
+    ("delete manifests writable", "delete_manifests_writable"),
+    ("S3 signer registered once", "s3_signer_registered_once"),
+    ("S3 signing overlaps", "s3_signing_overlaps"),
+    ("library string bounds encodable", "string_upper_bounds_encodable"),
+)
 
 
 #: How the last :func:`detect` answered, for ``zamboni doctor``. Not a
