@@ -47,7 +47,8 @@ wrong.
 
 ### 2.1 Imported symbols
 
-Five symbols, at seven import statements (re-derived 2026-10-28 for #240, which
+Five symbols, at eight import statements (re-derived 2026-11-29 for #315, which added
+the second `_OverwriteFiles` import in `capabilities.py`; 2026-10-28 for #240, which
 dropped `_FastAppendFiles`, line numbers again for #245, and first 2026-10-27 by walking every
 `ImportFrom` of a `pyiceberg` module in `src/` with `ast` and keeping the names
 that start with `_`; the `git grep` this line used to cite misses the
@@ -55,9 +56,9 @@ parenthesised, one-name-per-line imports).
 
 | Symbol | Imported by | What public API cannot do |
 |---|---|---|
-| `_OverwriteFiles` | `committer.py:31`, `capabilities.py:345`, `testing.py:54` | Base for `_ReplaceFiles`, and for `testing._CommitDeleteFiles`, which registers **position delete files** -- PyIceberg 0.12.0 cannot commit them into a delete manifest. Nothing public emits a `replace` snapshot |
-| `_SnapshotProducer` | `capabilities.py:345` **only** | Probed for the `operation` constructor argument. `evolution.py` names it in prose and does not import it |
-| `_dataframe_to_data_files` | `backends/duckdb_arrow.py:30`, `capabilities.py:579`, `capabilities.py:965` | Computes the partition key **from the data**, so `bucket` works. `add_files` infers it from statistics |
+| `_OverwriteFiles` | `committer.py:31`, `capabilities.py:410`, `capabilities.py:1173`, `testing.py:55` | Base for `_ReplaceFiles`, and for `testing._CommitDeleteFiles`, which registers **position delete files** -- PyIceberg 0.12.0 cannot commit them into a delete manifest. `capabilities.py:1173` subclasses it inside the `rewrites_keep_manifest_content` probe, lifting only `_deleted_entries`' data-file filter (#315). Nothing public emits a `replace` snapshot |
+| `_SnapshotProducer` | `capabilities.py:410` **only** | Probed for the `operation` constructor argument. `evolution.py` names it in prose and does not import it |
+| `_dataframe_to_data_files` | `backends/duckdb_arrow.py:30`, `capabilities.py:661`, `capabilities.py:1284` | Computes the partition key **from the data**, so `bucket` works. `add_files` infers it from statistics |
 | `_validate_data_files_exist`, `_validate_no_new_deletes_for_data_files` | `committer.py:134` (`pyiceberg.table.update.validate`) | The two validators a rewrite needs, called by `_ReplaceFiles._validate_concurrency`'s fallback on a build whose own method also refuses unrelated appends (#239). Upstream's, so the rule they enforce is not re-implemented |
 
 `PyArrowFileIO._initialize_fs` is **not** in this table: it is never imported, only
@@ -84,10 +85,10 @@ _OverwriteFiles                     (pyiceberg.table.update.snapshot)
 ├── _ReplaceFiles                   committer.py     -- relabels the snapshot `replace`
 │   ├── MultiSpecReplaceFiles       evolution.py     -- one commit spanning two partition specs
 │   ├── _RewriteManifests           manifests.py     -- regroup manifests, touch no data
-│   └── _RemoveDeleteFiles          deletes.py       -- drop whole delete manifests
+│   └── _RemoveDeleteFiles          deletes.py       -- drop whole delete manifests, recorded in one
 └── _CommitDeleteFiles              testing.py       -- register position delete files, as `delete`
 ManifestWriterV2                    (pyiceberg.manifest -- public name, private contract)
-└── _DeleteManifestWriter           testing.py:222   -- label a manifest `content: deletes`
+└── _DeleteManifestWriter           deletes.py:87    -- label a manifest `content: deletes`
 ```
 
 The third base is easy to miss because its name carries no underscore.
@@ -96,10 +97,13 @@ is the reason dangling-delete removal can only drop whole manifests. Since
 ZMBNI-38 `delete_manifests_writable` no longer *reads* that method: it writes a
 manifest holding a position-delete entry and reads the label back off
 `to_manifest_file()`, because a `content` parameter that exists but does not mean
-what we assume would stamp a delete manifest `content: data` silently. The
-subclass overriding `_meta` remains as much a private-contract dependency as
-anything above — so subclassing it to override `_meta` is
-as much a private-contract dependency as anything above.
+what we assume would stamp a delete manifest `content: data` silently.
+Subclassing it to override `_meta` is as much a private-contract dependency as
+anything above. Since #315 the subclass is not test-only: it moved from
+`testing.py` to `deletes.py`, where `_delete_manifest_writer` uses it to record a
+delete file's removal on a build where `delete_manifests_writable` is false, and
+`write_manifest(content=DELETES)` where it holds. `testing.py` imports it from
+there.
 
 ### 2.3 Overridden private methods
 
@@ -115,19 +119,20 @@ Six names. `git grep -nE "super\(\)\._"` finds the overrides that delegate;
 |---|---|---|
 | `_summary()` | `committer.py:76`, `evolution.py:97` | `committer.py`: let PyIceberg compute the totals as an overwrite, then relabel the finished summary as whatever was asked for (the label half used to sit in `evolution.py`, correcting a hardcode here; ZMBNI-59). `evolution.py`: summarise added files under their own spec -- a **probe-gated fallback** that is `super()` wherever `added_files_honour_spec` holds (ZMBNI-83) |
 | `_validate_concurrency()` | `committer.py:96` | Let a rewrite commit over an append that landed while it ran, in a partition it never touched. Stock 0.12.0 refuses that ("Added data files were found matching the filter"); the fork does not (ZMBNI-79). A **probe-gated fallback**: `super()` wherever `rewrite_ignores_unrelated_append` holds, or the producer has a predicate; otherwise the fork's method with no predicate -- the commit-window checks plus the two validators in §2.1 (#239) |
-| `_existing_manifests()` | `deletes.py:106` **only** | Refuse the one path that corrupts metadata: upstream rewrites a partially-emptied manifest through `new_manifest_writer(spec)`, whose `content` defaults to `DATA`, on the fork as on stock. Delegates to `super()` otherwise |
-| `_deleted_entries()` | `deletes.py:82`, `manifests.py:258` | `manifests.py`: a manifest rewrite deletes no entries. `deletes.py`: drop whole delete manifests, which is all this tool does: stock `ManifestWriterV2` cannot write a delete manifest, and splitting one on the fork is #9 (§2.2) |
-| `_manifests()` | `manifests.py:261`, `testing.py:251`, `evolution.py:159` | `evolution.py`: one added manifest per partition spec, where upstream writes one under `table_metadata.spec()` -- the second **probe-gated fallback** (ZMBNI-83), dead code on the fork |
-| `_meta` | `testing.py:235` | A **property**, not a method. Labels a manifest `content: deletes`, which `ManifestWriterV2` will not do |
+| `_existing_manifests()` | `deletes.py:221` **only** | Refuse to rewrite a partially-emptied delete manifest. Stock, and fork tags before `maintenance/2026-11-29`, rewrite it through `new_manifest_writer(spec)`, whose `content` defaults to `DATA`; the fork from then keeps the content (#315), and the refusal stays until #9 plans a split. Delegates to `super()` otherwise |
+| `_deleted_entries()` | `deletes.py:161`, `manifests.py:258` | `manifests.py`: a manifest rewrite deletes no entries. `deletes.py`: record delete files' removal as well as data files', under the removing snapshot's id (#315). It drops whole delete manifests only: splitting one is #9 (§2.2) |
+| `_manifests()` | `manifests.py:261`, `testing.py:261`, `evolution.py:159`, `deletes.py:192` | `evolution.py`: one added manifest per partition spec, where upstream writes one under `table_metadata.spec()` -- the second **probe-gated fallback** (ZMBNI-83), dead code on the fork. `deletes.py`: write delete files' removal entries into a delete manifest, where upstream groups them by spec only and writes a data manifest -- **probe-gated** on `rewrites_keep_manifest_content`, dead code on the fork from `maintenance/2026-11-29` (#315) |
+| `_meta` | `deletes.py:102` | A **property**, not a method. Labels a manifest `content: deletes`, which stock `ManifestWriterV2` will not do |
 
-**Three overrides are fallbacks for what only the maintenance fork does**,
+**Four overrides are fallbacks for what only the maintenance fork does**,
 each gated on a behavioural probe so it stands down where the library behaves:
-`evolution.py`'s `_summary` and `_manifests` (ZMBNI-83) and `committer.py`'s
-`_validate_concurrency` (#239). The probe is what stops two copies drifting:
+`evolution.py`'s `_summary` and `_manifests` (ZMBNI-83), `committer.py`'s
+`_validate_concurrency` (#239) and `deletes.py`'s `_manifests` (#315). The probe is what stops two copies drifting:
 it measures the library, not our override, so a fallback cannot mask a library
 that has been fixed. Each is exercised on the fork by forcing its probe false
-(`tests/test_evolution.py`, and
-`test_both_validation_paths_pass_an_unrelated_append_and_refuse_a_touched_file`),
+(`tests/test_evolution.py`,
+`test_both_validation_paths_pass_an_unrelated_append_and_refuse_a_touched_file`, and
+`test_a_removed_delete_file_is_recorded_in_a_delete_manifest_under_the_removing_snapshot`),
 and for real by the `consumer` CI leg on stock.
 
 This section said "`evolution.py` now overrides nothing" from ZMBNI-58 until
@@ -150,15 +155,21 @@ commit.
 `_predicate` (1) · `_operation` (set by us, read by upstream)
 
 #239 added the last two and one `_transaction` and three `_deleted_data_files`
-reads, all in `_ReplaceFiles._validate_concurrency`. The other totals are this
+reads, all in `_ReplaceFiles._validate_concurrency`. #315 added, in `deletes.py`,
+three `_snapshot_id`, two `_compression` and one `_transaction` read
+(`_deleted_entries` and `_delete_manifest_writer`), and in the
+`rewrites_keep_manifest_content` probe's subclass two `_parent_snapshot_id`, one
+`_transaction`, two `_io`, one `_snapshot_id` and one `_deleted_data_files`. They
+are listed here rather than added to totals that were never re-derived. The other totals are this
 document's earlier counts, carried forward: a `self.<name>` grep over `src/`
 gives lower numbers for several (15 for `_transaction` before #239), so they
 were counted some other way that was not recorded, and are not re-derived here.
 
 Counts are code references only, excluding prose. `_compression` was absent from
-an earlier revision of this list — read at `evolution.py:163`, `:190`, `:252`,
-`manifests.py:268` and `testing.py:238`, every one of them passing
-`avro_compression=` to `write_manifest`. Missing it is exactly the failure this
+an earlier revision of this list — read at `evolution.py:191` and `:248`,
+`manifests.py:270`, `testing.py:273` and, since #315, `deletes.py:129` and `:137`
+(re-derived 2026-11-29; the earlier list named three `evolution.py` lines), every
+one of them passing `avro_compression=` to a manifest writer. Missing it is exactly the failure this
 subsection warns about: it appears in no import, so an audit that greps imports
 does not see it, and a rename surfaces as an `AttributeError` mid-commit.
 
@@ -433,7 +444,8 @@ fine**. Nothing below should be raised upstream without that step.
 | `_OverwriteFiles` → `_ReplaceFiles`, `_summary` relabel | `update_snapshot_summaries` still rejects `REPLACE` (`snapshots.py:354`) | probe: `replace_summary_supported = False` |
 | `_manifests` for added-file specs | Upstream still writes every added file under `table_metadata.spec()` | source, `main` |
 | `_deleted_entries` no-ops | Metadata-only operations delete nothing; this is the extension point used as intended | — |
-| `_existing_manifests` refusal | Its rewrite asks `new_manifest_writer` for `DATA`, so a partly emptied delete manifest would be relabelled -- on the fork too, where `delete_manifests_writable = True` | source, fork `maintenance/2026-11-23` |
+| `_existing_manifests` refusal | On stock, and on fork tags before `maintenance/2026-11-29`, its rewrite asks `new_manifest_writer` for `DATA`, so a partly emptied delete manifest would be relabelled. From that tag the fork keeps the content (#315); the refusal stays because nothing plans a split until #9 | source, fork `maintenance/2026-11-23`; probe `rewrites_keep_manifest_content`, fork `maintenance/2026-11-29` |
+| `_RemoveDeleteFiles._manifests` | On stock, and on fork tags before `maintenance/2026-11-29`, `_write_delete_manifest` writes a delete file's removal entry into a data manifest (#315) | probe `rewrites_keep_manifest_content = False` on both; Spark's `entries` table listed no removed delete file |
 | `_SnapshotProducer` | Probe only; dies with ZMBNI-38 | — |
 | `_CommitDeleteFiles`, `_meta` | PyIceberg 0.12.0 cannot commit position deletes into a delete manifest | probe, as above |
 

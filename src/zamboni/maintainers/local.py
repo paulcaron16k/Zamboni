@@ -368,10 +368,11 @@ def dangling_delete_support(probes) -> OperationSupport:
       ``ManifestWriterV2.content()`` returns DATA unconditionally, so no
       delete manifest can be written at all.
     - Where it is true (the maintenance fork, #240), one can be written, but
-      Zamboni does not write one yet. PyIceberg's own path for a partly
-      emptied manifest is no help: ``_OverwriteFiles._existing_manifests``
-      rewrites it through ``new_manifest_writer(spec)``, whose ``content``
-      defaults to DATA.
+      Zamboni does not split one yet. PyIceberg's own path for a partly
+      emptied manifest, ``_OverwriteFiles._existing_manifests``, rewrote it
+      as a data manifest on fork tags before ``maintenance/2026-11-29``; from
+      then it keeps the content (#315, ``rewrites_keep_manifest_content``),
+      which #9 can build on.
 
     Before #310 this declared FULL on a writable build, claiming a rewrite
     nothing performed. FULL waits for #9's code that splits a manifest,

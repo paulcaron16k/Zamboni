@@ -109,6 +109,91 @@ def test_removal_is_recorded_in_the_snapshot_summary(session, mor_table):
     assert summary["zamboni.operation"] == "remove-dangling-deletes"
 
 
+#: Which code writes the manifest recording a delete file's removal (#315):
+#: the library, Zamboni with the library's writer, or Zamboni with its own.
+#: Each forces the probes to say so; a forced True needs the build to have it.
+REMOVAL_WRITERS = {
+    "library": {"rewrites_keep_manifest_content": True, "delete_manifests_writable": True},
+    "fallback-library-writer": {
+        "rewrites_keep_manifest_content": False,
+        "delete_manifests_writable": True,
+    },
+    "fallback-own-writer": {
+        "rewrites_keep_manifest_content": False,
+        "delete_manifests_writable": False,
+    },
+}
+
+
+@pytest.mark.parametrize("path", REMOVAL_WRITERS)
+def test_a_removed_delete_file_is_recorded_in_a_delete_manifest_under_the_removing_snapshot(
+    session, mor_table, monkeypatch, path
+):
+    """The DELETED entry for a delete file is in a delete manifest, stamped with the removal.
+
+    The spec keeps delete files out of data manifests, and gives a DELETED
+    entry the id of the snapshot that deleted it. Before #315 both were wrong:
+    the entry sat in a manifest labelled ``data``, under the snapshot that had
+    added the file. Read back from the manifest list *and* the avro header,
+    since a reader may trust either.
+    """
+    from dataclasses import replace
+
+    from pyiceberg.avro.file import AvroFile
+    from pyiceberg.manifest import ManifestEntry, ManifestEntryStatus
+
+    from zamboni import deletes
+    from zamboni.capabilities import detect
+
+    forced = REMOVAL_WRITERS[path]
+    actual = detect()
+    for probe, value in forced.items():
+        if value and not getattr(actual, probe):
+            pytest.skip(f"this build answers {probe} false, so the {path} path cannot run on it")
+    monkeypatch.setattr(deletes, "detect", lambda: replace(actual, **forced))
+
+    # Instrumentation, so a parametrisation that quietly took another path fails.
+    taken = []
+    real_writer = deletes._delete_manifest_writer
+    monkeypatch.setattr(
+        deletes,
+        "_delete_manifest_writer",
+        lambda producer, spec: taken.append(type(w := real_writer(producer, spec)).__name__) or w,
+    )
+
+    TableCompactor(session, "db.mor", CompactionConfig()).execute()
+    tbl = session.table("db.mor")
+    (removed,) = delete_files(tbl)
+    before = live_ids(tbl)
+
+    result = DanglingDeleteCleaner().run(tbl)
+
+    expected_writer = {
+        "library": [],
+        "fallback-library-writer": ["ManifestWriterV2"],
+        "fallback-own-writer": ["_DeleteManifestWriter"],
+    }[path]
+    assert taken == expected_writer
+
+    tbl = session.table("db.mor")
+    snapshot = tbl.current_snapshot()
+    assert snapshot.snapshot_id == result.snapshot_id
+    recorded = []
+    for manifest in snapshot.manifests(io=tbl.io):
+        entries = manifest.fetch_manifest_entry(io=tbl.io, discard_deleted=False)
+        holds = {e.data_file.content == DataFileContent.DATA for e in entries}
+        assert holds == {manifest.content == ManifestContent.DATA}, (
+            f"{manifest.manifest_path} is labelled {manifest.content.name} but holds other files"
+        )
+        for entry in entries:
+            if entry.status == ManifestEntryStatus.DELETED and entry.data_file == removed:
+                with AvroFile[ManifestEntry](tbl.io.new_input(manifest.manifest_path)) as avro:
+                    header = avro.header.meta["content"]
+                recorded.append((manifest.content, header, entry.snapshot_id))
+    assert recorded == [(ManifestContent.DELETES, "deletes", snapshot.snapshot_id)]
+    assert live_ids(tbl) == before
+
+
 def test_removal_leaves_the_file_on_disk_for_time_travel(session, mor_table):
     """Metadata only -- older snapshots still reference it, as with compaction."""
     TableCompactor(session, "db.mor", CompactionConfig()).execute()

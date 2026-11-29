@@ -296,9 +296,10 @@ files (ZMBNI-1505). What follows is the scope of *this* implementation.
 
 - **Rewriting a partially dangling delete manifest** — on stock PyIceberg 0.12,
   `ManifestWriterV2.content()` returns `ManifestContent.DATA` unconditionally, so it cannot
-  write a delete manifest at all. The maintenance fork can (#240), but its own rewrite of a
-  partly emptied manifest still asks for `DATA`, so the split would be Zamboni's to write.
-  Tracked as #9 (ZMBNI-604).
+  write a delete manifest at all. The maintenance fork can (#240), and from
+  `maintenance/2026-11-29` its own rewrite of a partly emptied manifest keeps the manifest's
+  content (#315). Planning which manifests to split, and declaring it, is still Zamboni's to
+  write. Tracked as #9 (ZMBNI-604).
 - **Splitting one partition across manifests** — *not* an upstream limitation but a
   deliberate choice, and an earlier draft of this section wrongly conflated the two. A
   manifest records lower/upper partition bounds, so splitting one partition across manifests

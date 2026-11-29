@@ -21,8 +21,9 @@ writer returns ``ManifestContent.DATA`` unconditionally on 0.12.0. The spec
 requires delete files to be tracked in delete manifests, so the table would be
 readable-but-wrong: PyIceberg and DuckDB both dispatch on the *entry's* content
 and cope, but an engine that prunes on manifest content would miss every
-delete. :class:`_DeleteManifestWriter` supplies the missing writer so the
-simulation is what it claims to be.
+delete. :class:`zamboni.deletes._DeleteManifestWriter` supplies the missing
+writer so the simulation is what it claims to be; it lives there because
+dangling-delete removal writes delete manifests too (#315).
 
 **The producer.** The snapshot must not be an append. The spec defines
 ``append`` as only data files added, so an incremental reader takes it as pure
@@ -45,16 +46,16 @@ from pyiceberg.manifest import (
     DataFile,
     DataFileContent,
     FileFormat,
-    ManifestContent,
     ManifestEntry,
     ManifestEntryStatus,
     ManifestFile,
-    ManifestWriterV2,
 )
 from pyiceberg.table import Table
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.update.snapshot import _OverwriteFiles
 from pyiceberg.typedef import Record
+
+from .deletes import _DeleteManifestWriter
 
 #: Iceberg's reserved field ids for the positional delete schema.
 DELETE_FILE_PATH_FIELD_ID = 2147483546
@@ -243,23 +244,6 @@ def write_position_deletes(
 
     tbl.refresh()
     return len(written)
-
-
-class _DeleteManifestWriter(ManifestWriterV2):
-    """The delete-manifest writer PyIceberg does not have.
-
-    ``ManifestWriterV2`` hardcodes ``content()`` to ``DATA`` and writes
-    ``content: data`` into the avro metadata. Both have to change together --
-    the manifest-list entry and the file itself must agree, or a reader that
-    trusts one over the other sees a different table.
-    """
-
-    def content(self) -> ManifestContent:
-        return ManifestContent.DELETES
-
-    @property
-    def _meta(self) -> dict[str, str]:
-        return {**super()._meta, "content": "deletes"}
 
 
 class _CommitDeleteFiles(_OverwriteFiles):

@@ -15,17 +15,25 @@ Two upstream facts shape the design, both verified against 0.11.1 and main:
    drops it from the rewritten manifest without recording a DELETED entry.
    :class:`_RemoveDeleteFiles` overrides that.
 
-2. A partly emptied manifest is rewritten by
-   ``_OverwriteFiles._existing_manifests`` through
-   ``new_manifest_writer(spec)``, whose ``content`` defaults to DATA. On stock
-   0.12.0 ``ManifestWriterV2.content()`` returns ``ManifestContent.DATA``
-   unconditionally, so no delete manifest can be written at all. The
-   maintenance fork can write one (#240, probed as
-   ``delete_manifests_writable``), but its rewrite path still asks for DATA.
-   So a delete manifest is **dropped whole** or left alone, never rewritten
-   -- rewriting one would produce a manifest claiming to hold data files, and
-   a reader would then treat position deletes as rows. Splitting one with a
-   writer that can label it is #9, not done.
+2. Those removal entries are written by ``_SnapshotProducer._manifests``,
+   which on stock 0.12.0 and on fork tags before ``maintenance/2026-11-29``
+   groups them by spec alone and writes each group as a *data* manifest. So a
+   delete file's removal was recorded in a data manifest, and until #315 under
+   the snapshot that added it rather than the one that removed it.
+   :class:`_RemoveDeleteFiles` writes them into a delete manifest itself
+   unless ``rewrites_keep_manifest_content`` says the library already does.
+
+3. A partly emptied manifest is rewritten by
+   ``_OverwriteFiles._existing_manifests``. On stock 0.12.0 that asks
+   ``new_manifest_writer(spec)`` for the default content, DATA, and
+   ``ManifestWriterV2.content()`` returns DATA unconditionally anyway, so no
+   delete manifest can be written at all. The maintenance fork can write one
+   (#240, probed as ``delete_manifests_writable``), and from
+   ``maintenance/2026-11-29`` its rewrite keeps the manifest's content (#315,
+   probed as ``rewrites_keep_manifest_content``). Zamboni still drops a delete
+   manifest **whole** or leaves it alone, never rewrites it: where the library
+   would label the rewrite as data, a reader would treat position deletes as
+   rows, and where it would not, splitting one is #9, not done.
 
 Hence the contract: a delete file is removed only when *every* live entry in
 its manifest is also dangling. Anything else is reported as retained, with the
@@ -52,11 +60,17 @@ from pyiceberg.manifest import (
     ManifestContent,
     ManifestEntry,
     ManifestEntryStatus,
+    ManifestFile,
+    ManifestWriter,
+    ManifestWriterV2,
+    write_manifest,
 )
+from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table import Table
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.typedef import Record
 
+from .capabilities import detect
 from .committer import ConcurrentModification, _ReplaceFiles
 from .health import OPERATION_STAMP, REMOVE_DANGLING_DELETES_STAMP
 from .units import human_bytes
@@ -70,6 +84,60 @@ class DanglingDeleteError(RuntimeError):
     """The removal could not be performed safely."""
 
 
+class _DeleteManifestWriter(ManifestWriterV2):
+    """A manifest writer that labels what it writes as delete files.
+
+    Stock 0.12.0's ``ManifestWriterV2`` hardcodes ``content()`` to ``DATA`` and
+    writes ``content: data`` into the avro metadata. Both have to change
+    together -- the manifest-list entry and the file itself must agree, or a
+    reader that trusts one over the other sees a different table. Used only
+    where ``delete_manifests_writable`` is false: see
+    :func:`_delete_manifest_writer`.
+    """
+
+    def content(self) -> ManifestContent:
+        return ManifestContent.DELETES
+
+    @property
+    def _meta(self) -> dict[str, str]:
+        return {**super()._meta, "content": "deletes"}
+
+
+def _delete_manifest_writer(producer: _ReplaceFiles, spec: PartitionSpec) -> ManifestWriter:
+    """A writer for one delete manifest of ``producer``'s snapshot.
+
+    The library's own where ``delete_manifests_writable`` held -- asked for
+    through ``write_manifest``, the function that probe wrote with -- and
+    :class:`_DeleteManifestWriter` otherwise, so every build can record a
+    delete file's removal where the spec puts it. Format version 2 only: V1
+    has no delete files, and neither writer here writes V3.
+    """
+    metadata = producer._transaction.table_metadata
+    if metadata.format_version != 2:
+        raise DanglingDeleteError(
+            f"cannot write a delete manifest for format version {metadata.format_version}"
+        )
+    schema = metadata.schema()
+    output = producer.new_manifest_output()
+    if detect().delete_manifests_writable:
+        return write_manifest(
+            format_version=2,
+            spec=spec,
+            schema=schema,
+            output_file=output,
+            snapshot_id=producer._snapshot_id,
+            avro_compression=producer._compression,
+            content=ManifestContent.DELETES,
+        )
+    return _DeleteManifestWriter(
+        spec=spec,
+        schema=schema,
+        output_file=output,
+        snapshot_id=producer._snapshot_id,
+        avro_compression=producer._compression,
+    )
+
+
 class _RemoveDeleteFiles(_ReplaceFiles):
     """A replace producer that can also remove *delete* files.
 
@@ -77,7 +145,18 @@ class _RemoveDeleteFiles(_ReplaceFiles):
     would leave the removal untracked: the file vanishes from the manifest list
     but no snapshot says it was removed, so incremental readers never learn and
     the summary totals are wrong.
+
+    Recording them is not enough on its own: the library writes those entries
+    as data manifests unless it labels manifests by what they hold, which the
+    ``rewrites_keep_manifest_content`` probe establishes. Where it does not,
+    :meth:`_manifests` holds the delete files' entries back from it and writes
+    them itself (#315). Where it does, that override stands down, so the two
+    cannot drift apart.
     """
+
+    #: Collects the delete files' removal entries while :meth:`_manifests`
+    #: holds them back from the library; ``None`` the rest of the time.
+    _held_back: list[ManifestEntry] | None = None
 
     def _deleted_entries(self) -> list[ManifestEntry]:
         if self._parent_snapshot_id is None:
@@ -95,22 +174,60 @@ class _RemoveDeleteFiles(_ReplaceFiles):
                     entries.append(
                         ManifestEntry.from_args(
                             status=ManifestEntryStatus.DELETED,
-                            snapshot_id=entry.snapshot_id,
+                            # The snapshot that removes it, as the spec defines a
+                            # DELETED entry's id and upstream writes it. Copying
+                            # the entry's own id recorded the snapshot that added
+                            # the file instead (#315).
+                            snapshot_id=self._snapshot_id,
                             sequence_number=entry.sequence_number,
                             file_sequence_number=entry.file_sequence_number,
                             data_file=entry.data_file,
                         )
                     )
-        return entries
+        if self._held_back is None:
+            return entries
+        self._held_back.extend(e for e in entries if e.data_file.content != DataFileContent.DATA)
+        return [e for e in entries if e.data_file.content == DataFileContent.DATA]
+
+    def _manifests(self) -> list[ManifestFile]:
+        """The library's manifests, with delete files' removals in delete manifests.
+
+        Stands down where the library already writes them there. Otherwise the
+        library writes everything else, and the entries it would have written
+        into a data manifest are written here, one delete manifest per spec.
+        The library calls :meth:`_deleted_entries` once, from inside its own
+        ``_manifests``, so collecting them during that call misses none.
+        """
+        if detect().rewrites_keep_manifest_content:
+            return super()._manifests()
+
+        self._held_back = []
+        try:
+            manifests = super()._manifests()
+            held_back = self._held_back
+        finally:
+            self._held_back = None
+
+        by_spec: dict[int, list[ManifestEntry]] = defaultdict(list)
+        for entry in held_back:
+            by_spec[entry.data_file.spec_id].append(entry)
+        for spec_id, entries in sorted(by_spec.items()):
+            with _delete_manifest_writer(self, self.spec(spec_id)) as writer:
+                for entry in entries:
+                    writer.add_entry(entry)
+            manifests.append(writer.to_manifest_file())
+        return manifests
 
     def _existing_manifests(self):
-        """Refuse the one path that would corrupt metadata.
+        """Refuse to rewrite a partly emptied delete manifest.
 
-        Upstream rewrites a partially-emptied manifest through
-        ``write_manifest``, which stamps ``content: data``. Planning only ever
-        hands us whole manifests, so this should be unreachable -- it is here
-        because "should be unreachable" is exactly what a silent corruption
-        looks like in hindsight.
+        On stock 0.12.0 and fork tags before ``maintenance/2026-11-29``, the
+        library rewrites one as a data manifest, which is metadata corruption.
+        Where ``rewrites_keep_manifest_content`` holds it would not, but
+        planning never asks for a split: that is #9. Planning only ever hands us
+        whole manifests, so this should be unreachable -- it is here because
+        "should be unreachable" is exactly what a silent corruption looks like
+        in hindsight.
         """
         snapshot = self._transaction.table_metadata.snapshot_by_name(name=self._target_branch)
         if snapshot is not None:
@@ -120,9 +237,14 @@ class _RemoveDeleteFiles(_ReplaceFiles):
                 live = manifest.fetch_manifest_entry(io=self._io, discard_deleted=True)
                 removed = [e for e in live if e.data_file in self._deleted_data_files]
                 if removed and len(removed) != len(live):
+                    why = (
+                        "Zamboni does not split a delete manifest yet (#9)"
+                        if detect().rewrites_keep_manifest_content
+                        else "PyIceberg would label it a data manifest"
+                    )
                     raise DanglingDeleteError(
                         f"{manifest.manifest_path}: refusing to rewrite a partially-emptied "
-                        "delete manifest -- PyIceberg would label it a data manifest."
+                        f"delete manifest -- {why}."
                     )
         return super()._existing_manifests()
 
