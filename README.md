@@ -1084,6 +1084,7 @@ maintenance fork this repository pins and on stock PyIceberg 0.12.0 from PyPI, w
 | `rewrite ignores unrelated append` | a rewrite commits over a concurrent append to a partition it never touched | yes | no |
 | `equality deletes readable` | scan planning can apply equality deletes | no | no |
 | `delete manifests writable` | a manifest written as a delete manifest reads back labelled as one | yes | no |
+| `rewrites keep manifest content` | an overwrite writes a rewritten delete manifest, and a delete file's removal, as delete manifests | yes | no |
 | `S3 signer registered once` | every S3 filesystem keeps its own request signer, rather than sharing one | yes | no |
 | `S3 signing overlaps` | a signer waiting on its endpoint leaves fsspec's event loop free to sign another request | yes | no |
 | `library string bounds encodable` | a truncated string upper bound is rounded past the surrogate block, so it can be serialized | yes | no |
@@ -1095,13 +1096,14 @@ the build it runs on, so CI checks the fork column and, in the consumer job, the
 **Two installs of the same declared range differ here.** Both report `pyiceberg 0.12.0`;
 no version number tells them apart, which is the argument for probes in one line. Where
 stock answers no on `added files honour their spec`, `rewrite ignores unrelated append`,
-both S3 signing rows and `library string bounds encodable`, Zamboni supplies the
+`rewrites keep manifest content`, both S3 signing rows and `library string bounds
+encodable`, Zamboni supplies the
 behaviour itself, and each of those fallbacks stands down on a library that already has
 it. `equality deletes readable` is no on
 both, which is why equality-delete tables stay blocked for local compaction. `delete
 manifests writable` changes only the reason `remove-dangling-deletes` gives for dropping
-whole delete manifests: it does so on both builds, because splitting one is #9, not yet
-written.
+whole delete manifests, and which writer labels a delete manifest: it drops whole ones on
+both builds, because splitting one is #9, not yet written.
 
 The probes also gate safety. `manifest_pruning_is_safe` requires the delete-predicate
 derivation whenever predicate pruning is on; a build with pruning and no derivation would

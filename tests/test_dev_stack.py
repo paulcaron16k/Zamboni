@@ -1083,6 +1083,72 @@ def test_dangling_removal_clears_the_equality_delete_spark_compaction_leaves(
 
 
 @pytest.mark.spark
+def test_spark_reads_a_dangling_delete_removal_as_a_removed_delete_file(
+    spark_env, session, request
+):
+    """#315: what Java reads back from the manifests Zamboni's removal writes.
+
+    The entry recording a removed delete file must be read as a removed
+    *delete* file, under the snapshot that removed it -- through Spark's
+    ``manifests`` table, which reports the manifest list, and its ``entries``
+    table, which reads the manifest files themselves.
+    """
+    from zamboni import CompactionConfig, TableCompactor
+    from zamboni.deletes import DanglingDeleteCleaner
+    from zamboni.testing import add_position_deletes
+
+    namespace = f"zs315_{uuid.uuid4().hex[:8]}"
+    session.catalog.create_namespace(namespace)
+    request.addfinalizer(lambda: _drop_namespace(session, namespace))
+    identifier = f"{namespace}.events"
+    tbl = session.catalog.create_table(
+        identifier, schema=SCHEMA, properties={"format-version": "2"}
+    )
+    for start in (0, 6):
+        tbl.append(
+            pa.table(
+                {
+                    "id": pa.array(range(start, start + 6), type=pa.int32()),
+                    "category": pa.array(["a"] * 6, type=pa.string()),
+                },
+                schema=ARROW,
+            )
+        )
+    tbl.refresh()
+    target = sorted(task.file.file_path for task in tbl.scan().plan_files())[0]
+    add_position_deletes(tbl, target, [0, 1])
+    TableCompactor(session, identifier, CompactionConfig()).execute()
+
+    spark = spark_maintainer(spark_env, session).connect()
+
+    def ids() -> list[int]:
+        spark.sql(f"REFRESH TABLE iceberg.{identifier}")
+        return sorted(row[0] for row in spark.sql(f"SELECT id FROM iceberg.{identifier}").collect())
+
+    before = ids()
+    assert len(before) == 10, "the position delete did not apply: this proves nothing"
+
+    result = DanglingDeleteCleaner(dry_run=False).run(session.table(identifier))
+    assert result.removed == 1
+
+    assert ids() == before, "removing a dangling delete changed what Spark reads"
+    added = spark.sql(
+        "SELECT content, deleted_data_files_count, deleted_delete_files_count "
+        f"FROM iceberg.{identifier}.manifests WHERE added_snapshot_id = {result.snapshot_id}"
+    ).collect()
+    assert [tuple(row) for row in added] == [(1, 0, 1)], (
+        "Spark does not see one delete manifest recording one removed delete file"
+    )
+    removed = spark.sql(
+        "SELECT snapshot_id, data_file.content "
+        f"FROM iceberg.{identifier}.entries WHERE status = 2 AND data_file.content != 0"
+    ).collect()
+    assert [tuple(row) for row in removed] == [(result.snapshot_id, 1)], (
+        "Spark does not read the removal as a position-delete file removed by this snapshot"
+    )
+
+
+@pytest.mark.spark
 def test_zorder_is_accepted_by_the_server(spark_env, session, spark_table):
     """The one thing Spark does that Trino cannot, so nothing else can cover it.
 

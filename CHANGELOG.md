@@ -177,6 +177,19 @@ Two categories beyond the usual set, because this tool deletes files:
 
 ### Fixed
 
+- **`remove-dangling-deletes` records a removed delete file in a delete
+  manifest, under the snapshot that removed it** (#315). The entry recording
+  the removal sat in a manifest labelled `data`, which the spec reserves for
+  data files, and carried the id of the snapshot that had added the file.
+  Zamboni's own expiry and orphan removal read neither; what other engines'
+  incremental readers and expiry made of it was not measured. Tables that
+  had a delete file removed keep such a manifest in their history until
+  those snapshots expire. A new probe, `rewrites keep manifest content`,
+  decides whether PyIceberg writes these entries correctly itself: true on
+  the maintenance fork from `maintenance/2026-11-29`, which this release
+  pins; false on stock 0.12.0, where Zamboni writes them with its own
+  delete-manifest writer, moved from `zamboni.testing` into
+  `zamboni.deletes`.
 - **The README's probe table is what `zamboni doctor` reports** (#312). It
   said there were eight probes, on "a checkout of this repository"; `doctor`
   prints twelve, four were missing, and the labels did not match doctor's.

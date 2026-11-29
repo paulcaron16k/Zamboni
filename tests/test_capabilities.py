@@ -82,6 +82,7 @@ def _caps(**overrides) -> PyIcebergCapabilities:
         "derives_delete_predicate": False,
         "equality_deletes_readable": False,
         "delete_manifests_writable": False,
+        "rewrites_keep_manifest_content": False,
         "s3_signer_registered_once": False,
         "s3_signing_overlaps": False,
         "string_upper_bounds_encodable": False,
@@ -244,6 +245,65 @@ def test_the_s3_signing_overlap_probe_answers_for_the_expected_build():
         "resolved, and that the fork pin carries #250."
     )
     assert [capabilities._s3_signing_overlaps() for _ in range(2)] == [fork] * 2
+
+
+def test_the_manifest_content_probe_answers_for_the_expected_build():
+    """Fork from ``maintenance/2026-11-29``: rewrites keep a manifest's content. Stock: they cannot.
+
+    Cross-checked by the ``library`` case of test_deletes'
+    ``test_a_removed_delete_file_is_recorded_in_a_delete_manifest_under_the_removing_snapshot``,
+    which runs a real removal with Zamboni's fallback stood down and reads the
+    labels back: a wrong True fails there.
+    """
+    from tests.conftest import library_honours_spec_expected
+    from zamboni import capabilities
+
+    fork = library_honours_spec_expected()
+    assert detect().rewrites_keep_manifest_content is fork, (
+        "the maintenance fork writes a rewritten delete manifest, and a delete file's removal, "
+        "as delete manifests (#315); stock 0.12.0 cannot write a delete manifest at all. This "
+        "build answered the other way -- check which PyIceberg the leg resolved, and that the "
+        "fork pin carries the fix."
+    )
+    assert capabilities._rewrites_keep_manifest_content() is fork
+
+
+def test_the_manifest_content_probe_is_not_run_where_no_delete_manifest_can_be_written(
+    monkeypatch,
+):
+    """Its setup commits delete files, which a build without the writer cannot do."""
+    from zamboni import capabilities
+
+    ran = []
+    monkeypatch.setattr(capabilities, "_delete_manifests_writable", lambda: False)
+    monkeypatch.setattr(
+        capabilities, "_rewrites_keep_manifest_content", lambda: ran.append(1) or True
+    )
+
+    probed = capabilities._probe()
+
+    assert ran == []
+    assert probed.capabilities.rewrites_keep_manifest_content is False
+
+
+@pytest.mark.parametrize(
+    ("answer", "declared"),
+    [(True, True), (False, False), ("could-not-run", False)],
+)
+def test_the_manifest_content_probe_defaults_to_running_the_fallback(monkeypatch, answer, declared):
+    """Unknown means False: Zamboni's own writing is correct on every build."""
+    from zamboni import capabilities
+
+    if answer == "could-not-run":
+        answer = capabilities.CouldNotRun(why="RuntimeError: probe failed")
+    monkeypatch.setattr(capabilities, "_delete_manifests_writable", lambda: True)
+    monkeypatch.setattr(capabilities, "_rewrites_keep_manifest_content", lambda: answer)
+
+    probed = capabilities._probe()
+
+    assert probed.capabilities.rewrites_keep_manifest_content is declared
+    if declared is False and not isinstance(answer, bool):
+        assert any(line.startswith("manifest-content probe:") for line in probed.unobserved)
 
 
 def _signs_once_but_inline(properties):

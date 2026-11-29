@@ -59,6 +59,15 @@ encodes the answer: microseconds, so it was not timed. It selects nothing:
 :mod:`zamboni.truncate` asks the function the writer calls itself, live, because
 what that name holds depends on the process, not the build.
 
+``rewrites_keep_manifest_content`` (#315) commits to a SQLite catalog, as the
+added-file probe does. Measured 2026-11-29, Python 3.13, three runs each by
+calling it directly: 420-461 ms first in a process, then 131-174 ms, on the
+fork with #315, on fork tag ``maintenance/2026-11-23`` and on stock 0.12.0.
+``detect()`` runs it only where ``delete_manifests_writable`` held, so on stock
+it costs nothing. A wrong True stands Zamboni's removal-entry writing down on a
+build that records a delete file's removal in a data manifest; a wrong False
+writes those entries in Zamboni, which is correct on every build.
+
 ``detect()`` is **330 ms** cold, and since ZMBNI-88 that is paid once per
 install rather than once per process, so the cost argument that once justified
 leaving a probe structural has largely expired.
@@ -203,8 +212,18 @@ class PyIcebergCapabilities:
     #: files whatever it was handed. True on the maintenance fork (#240).
     #: Dangling-delete removal drops whole delete manifests either way, since
     #: nothing splits one yet (#9, #310); this only chooses the reason it
-    #: gives. See :mod:`zamboni.deletes`.
+    #: gives, and which writer :mod:`zamboni.deletes` labels one with (#315).
     delete_manifests_writable: bool
+
+    #: An overwrite keeps a manifest's content when it writes one: a partly
+    #: emptied delete manifest is rewritten as a delete manifest, and the entry
+    #: recording a delete file's removal goes into one. Established by doing
+    #: both through PyIceberg's own overwrite producer, with only its data-file
+    #: filter lifted, and reading the labels back. False on stock 0.12.0, which
+    #: cannot write a delete manifest at all, and on fork tags before
+    #: ``maintenance/2026-11-29``; True on the fork from then. False runs
+    #: :class:`zamboni.deletes._RemoveDeleteFiles`' own manifest writing (#315).
+    rewrites_keep_manifest_content: bool
 
     #: Every S3 filesystem PyIceberg builds is signed by its own request signer,
     #: and keeps it when s3fs recreates the client. Established by building two
@@ -311,6 +330,7 @@ PROBE_LABELS: tuple[tuple[str, str], ...] = (
     ("rewrite ignores unrelated append", "rewrite_ignores_unrelated_append"),
     ("equality deletes readable", "equality_deletes_readable"),
     ("delete manifests writable", "delete_manifests_writable"),
+    ("rewrites keep manifest content", "rewrites_keep_manifest_content"),
     ("S3 signer registered once", "s3_signer_registered_once"),
     ("S3 signing overlaps", "s3_signing_overlaps"),
     ("library string bounds encodable", "string_upper_bounds_encodable"),
@@ -405,6 +425,9 @@ def _probe() -> Probed:
     added_files = _added_files_honour_their_spec()
     unrelated_append = _rewrite_ignores_unrelated_append()
     delete_manifests = _delete_manifests_writable()
+    # Only a build that can write a delete manifest can keep that label on one
+    # it rewrites, so the table-level probe runs only where the writer probe held.
+    keeps_content = _rewrites_keep_manifest_content() if delete_manifests is True else False
     signs_once = _s3_signer_registered_once()
     signing_overlaps = _s3_signing_overlaps()
 
@@ -414,6 +437,7 @@ def _probe() -> Probed:
             ("added-file spec probe", added_files),
             ("concurrent-append probe", unrelated_append),
             ("delete-manifest probe", delete_manifests),
+            ("manifest-content probe", keeps_content),
             ("S3 signer probe", signs_once),
             ("S3 signing-overlap probe", signing_overlaps),
         )
@@ -449,6 +473,11 @@ def _probe() -> Probed:
         # something does, guessing the other way would let it rewrite a delete
         # manifest into one labelled as data.
         delete_manifests_writable=delete_manifests is True,
+        # Unknown -> assume NOT, so Zamboni writes its removal entries itself.
+        # That path is correct on every build; standing down on one that does
+        # not keep the label would record a delete file's removal in a data
+        # manifest (#315).
+        rewrites_keep_manifest_content=keeps_content is True,
         # Unknown -> assume NOT, so the mirror installs. On a library that does
         # sign once it is redundant but correct; standing down on one that does
         # not would bring back unsigned requests and the last table loaded
@@ -1107,6 +1136,139 @@ def _delete_manifests_writable() -> bool | CouldNotRun:
             return writer.to_manifest_file().content is ManifestContent.DELETES
     except Exception as exc:  # pragma: no cover - any failure means "could not establish"
         logger.debug("delete-manifest behavioural probe did not complete", exc_info=True)
+        return CouldNotRun.from_exception(exc)
+
+
+def _rewrites_keep_manifest_content() -> bool | CouldNotRun:
+    """Does an overwrite label the manifests it writes by what they hold?
+
+    Behavioural, because the answer selects an implementation: False runs
+    :class:`zamboni.deletes._RemoveDeleteFiles`' own manifest writing. Both
+    halves live in code every build shares by name --
+    ``_OverwriteFiles._existing_manifests`` and the ``_write_delete_manifest``
+    closure inside ``_SnapshotProducer._manifests`` -- and differ only in
+    whether they pass a ``content`` to the writer.
+
+    The smallest table that shows both: one data file, then two position
+    deletes committed together, so they share a delete manifest; then one of
+    them removed. The removal goes through PyIceberg's overwrite producer with
+    a single override, ``_deleted_entries`` without its data-file filter, which
+    is all :class:`~zamboni.deletes._RemoveDeleteFiles` changes about what
+    reaches those writers. True only if the manifest rewritten around the
+    survivor and the one recording the removal are both labelled ``DELETES``.
+
+    The delete files are never read, so they are entries only: no Parquet is
+    written. Run only where :func:`_delete_manifests_writable` held, since a
+    build that cannot write a delete manifest cannot commit the setup.
+
+    Returns :class:`CouldNotRun` when the probe could not run; the caller then
+    runs Zamboni's own manifest writing, which is correct on every build.
+    """
+    try:
+        import tempfile
+
+        import pyarrow as pa
+        from pyiceberg.catalog.sql import SqlCatalog
+        from pyiceberg.manifest import (
+            DataFile,
+            DataFileContent,
+            FileFormat,
+            ManifestContent,
+            ManifestEntry,
+            ManifestEntryStatus,
+        )
+        from pyiceberg.schema import Schema
+        from pyiceberg.table.snapshots import Operation
+        from pyiceberg.table.update.snapshot import _OverwriteFiles
+        from pyiceberg.typedef import Record
+        from pyiceberg.types import IntegerType, NestedField
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        return CouldNotRun.from_exception(exc)
+
+    class _RecordsDeleteFileRemovals(_OverwriteFiles):
+        def _deleted_entries(self) -> list[ManifestEntry]:
+            assert self._parent_snapshot_id is not None
+            previous = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
+            assert previous is not None
+            return [
+                ManifestEntry.from_args(
+                    status=ManifestEntryStatus.DELETED,
+                    snapshot_id=self._snapshot_id,
+                    sequence_number=entry.sequence_number,
+                    file_sequence_number=entry.file_sequence_number,
+                    data_file=entry.data_file,
+                )
+                for manifest in previous.manifests(self._io)
+                for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True)
+                if entry.data_file in self._deleted_data_files
+            ]
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zamboni-probe-") as root:
+            catalog = SqlCatalog(
+                "zamboni_probe", uri=f"sqlite:///{root}/c.db", warehouse=f"file://{root}"
+            )
+            catalog.create_namespace("probe")
+            tbl = catalog.create_table(
+                "probe.t",
+                schema=Schema(NestedField(1, "k", IntegerType(), required=False)),
+                properties={"format-version": "2"},
+            )
+            # An overwrite of an empty table is labelled an append, which a
+            # build that keeps delete files out of appends refuses.
+            tbl.append(pa.table({"k": pa.array([1], type=pa.int32())}))
+
+            def position_delete(name: str) -> DataFile:
+                delete = DataFile.from_args(
+                    content=DataFileContent.POSITION_DELETES,
+                    file_path=f"file://{root}/{name}.parquet",
+                    file_format=FileFormat.PARQUET,
+                    partition=Record(),
+                    record_count=1,
+                    file_size_in_bytes=1,
+                )
+                delete.spec_id = 0
+                return delete
+
+            removed, kept = position_delete("removed"), position_delete("kept")
+            with tbl.transaction() as tx, tx.update_snapshot().overwrite() as add:
+                add.append_data_file(removed)
+                add.append_data_file(kept)
+            with (
+                tbl.transaction() as tx,
+                _RecordsDeleteFileRemovals(
+                    operation=Operation.OVERWRITE, transaction=tx, io=tbl.io
+                ) as remove,
+            ):
+                remove.delete_data_file(removed)
+
+            snapshot = tbl.current_snapshot()
+            assert snapshot is not None
+            # Every entry naming either file, with its status: a build that left
+            # the original manifest in place would still say DELETES for both,
+            # but with the removed file live.
+            seen = sorted(
+                (entry.data_file.file_path, entry.status.value, manifest.content.value)
+                for manifest in snapshot.manifests(tbl.io)
+                for entry in manifest.fetch_manifest_entry(tbl.io, discard_deleted=False)
+                if entry.data_file.file_path in (removed.file_path, kept.file_path)
+            )
+            return seen == sorted(
+                [
+                    (
+                        removed.file_path,
+                        ManifestEntryStatus.DELETED.value,
+                        ManifestContent.DELETES.value,
+                    ),
+                    (
+                        kept.file_path,
+                        ManifestEntryStatus.EXISTING.value,
+                        ManifestContent.DELETES.value,
+                    ),
+                ]
+            )
+    except Exception as exc:  # pragma: no cover - any failure means "could not establish"
+        logger.debug("manifest-content behavioural probe did not complete", exc_info=True)
         return CouldNotRun.from_exception(exc)
 
 
