@@ -165,7 +165,7 @@ implementation, extracted), plus `TrinoMaintainer` and `SparkMaintainer` stubs.
 
 **Why an interface at all.** The six operations are not Zamboni-specific — they
 are Iceberg's. Trino and Spark implement most of them already, better in places
-(Spark rewrites position delete files; we can only drop whole manifests) and
+(Spark rewrites position delete files; we could only drop whole manifests until #9) and
 worse in others (Trino cannot Z-order). An operator's real question is "maintain
 this table", not "maintain this table with PyIceberg". The interface is what lets
 the answer be chosen per table.
@@ -269,7 +269,7 @@ py4j — for the engine that overlaps Zamboni most, so it buys the least new rea
 per unit of work. It is also the one place where the interface must express that
 a *non-local* maintainer can do something the local one cannot: Spark's
 `remove-dangling-deletes` compaction option drops deletes per file rather than
-per whole manifest, which is precisely the limitation of ZMBNI-604 — and it
+per whole manifest, which is precisely the limitation of ZMBNI-604 (lifted by #9) — and it
 brings a second procedure, `rewrite_position_delete_files`, for compacting delete
 files, which neither Zamboni nor Trino has in any form. RM-6 informs this heavily — ice-keeper
 is a working Spark maintenance service and its Spark plumbing is prior art.

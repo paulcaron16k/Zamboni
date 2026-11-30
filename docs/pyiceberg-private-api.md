@@ -85,15 +85,16 @@ _OverwriteFiles                     (pyiceberg.table.update.snapshot)
 ├── _ReplaceFiles                   committer.py     -- relabels the snapshot `replace`
 │   ├── MultiSpecReplaceFiles       evolution.py     -- one commit spanning two partition specs
 │   ├── _RewriteManifests           manifests.py     -- regroup manifests, touch no data
-│   └── _RemoveDeleteFiles          deletes.py       -- drop whole delete manifests, recorded in one
+│   └── _RemoveDeleteFiles          deletes.py       -- drop or split delete manifests (#9)
 └── _CommitDeleteFiles              testing.py       -- register position delete files, as `delete`
 ManifestWriterV2                    (pyiceberg.manifest -- public name, private contract)
-└── _DeleteManifestWriter           deletes.py:87    -- label a manifest `content: deletes`
+└── _DeleteManifestWriter           deletes.py:89    -- label a manifest `content: deletes`
 ```
 
 The third base is easy to miss because its name carries no underscore.
-`ManifestWriterV2.content()` returns `ManifestContent.DATA` unconditionally, which
-is the reason dangling-delete removal can only drop whole manifests. Since
+On stock 0.12.0 `ManifestWriterV2.content()` returns `ManifestContent.DATA`
+unconditionally, which is why dangling-delete removal dropped only whole manifests
+until #9, and why it subclasses the writer there to split one. Since
 ZMBNI-38 `delete_manifests_writable` no longer *reads* that method: it writes a
 manifest holding a position-delete entry and reads the label back off
 `to_manifest_file()`, because a `content` parameter that exists but does not mean
@@ -119,20 +120,22 @@ Six names. `git grep -nE "super\(\)\._"` finds the overrides that delegate;
 |---|---|---|
 | `_summary()` | `committer.py:76`, `evolution.py:97` | `committer.py`: let PyIceberg compute the totals as an overwrite, then relabel the finished summary as whatever was asked for (the label half used to sit in `evolution.py`, correcting a hardcode here; ZMBNI-59). `evolution.py`: summarise added files under their own spec -- a **probe-gated fallback** that is `super()` wherever `added_files_honour_spec` holds (ZMBNI-83) |
 | `_validate_concurrency()` | `committer.py:96` | Let a rewrite commit over an append that landed while it ran, in a partition it never touched. Stock 0.12.0 refuses that ("Added data files were found matching the filter"); the fork does not (ZMBNI-79). A **probe-gated fallback**: `super()` wherever `rewrite_ignores_unrelated_append` holds, or the producer has a predicate; otherwise the fork's method with no predicate -- the commit-window checks plus the two validators in §2.1 (#239) |
-| `_existing_manifests()` | `deletes.py:221` **only** | Refuse to rewrite a partially-emptied delete manifest. Stock, and fork tags before `maintenance/2026-11-29`, rewrite it through `new_manifest_writer(spec)`, whose `content` defaults to `DATA`; the fork from then keeps the content (#315), and the refusal stays until #9 plans a split. Delegates to `super()` otherwise |
-| `_deleted_entries()` | `deletes.py:161`, `manifests.py:258` | `manifests.py`: a manifest rewrite deletes no entries. `deletes.py`: record delete files' removal as well as data files', under the removing snapshot's id (#315). It drops whole delete manifests only: splitting one is #9 (§2.2) |
-| `_manifests()` | `manifests.py:261`, `testing.py:261`, `evolution.py:159`, `deletes.py:192` | `evolution.py`: one added manifest per partition spec, where upstream writes one under `table_metadata.spec()` -- the second **probe-gated fallback** (ZMBNI-83), dead code on the fork. `deletes.py`: write delete files' removal entries into a delete manifest, where upstream groups them by spec only and writes a data manifest -- **probe-gated** on `rewrites_keep_manifest_content`, dead code on the fork from `maintenance/2026-11-29` (#315) |
-| `_meta` | `deletes.py:102` | A **property**, not a method. Labels a manifest `content: deletes`, which stock `ManifestWriterV2` will not do |
+| `_existing_manifests()` | `deletes.py:224` **only** | Rewrite a partly emptied delete manifest as a delete manifest, writing each survivor EXISTING with its sequence numbers and adding snapshot unchanged. Stock, and fork tags before `maintenance/2026-11-29`, rewrite it through `new_manifest_writer(spec)`, whose `content` defaults to `DATA`. A **probe-gated fallback**: `super()` where `rewrites_keep_manifest_content` holds, otherwise upstream's loop with `_delete_manifest_writer` for delete manifests and without its partition pruning (#9). Until #9 it refused the partial rewrite instead |
+| `_deleted_entries()` | `deletes.py:164`, `manifests.py:258` | `manifests.py`: a manifest rewrite deletes no entries. `deletes.py`: record delete files' removal as well as data files', under the removing snapshot's id (#315). It drops whole delete manifests only: splitting one is #9 (§2.2) |
+| `_manifests()` | `manifests.py:261`, `testing.py:261`, `evolution.py:159`, `deletes.py:195` | `evolution.py`: one added manifest per partition spec, where upstream writes one under `table_metadata.spec()` -- the second **probe-gated fallback** (ZMBNI-83), dead code on the fork. `deletes.py`: write delete files' removal entries into a delete manifest, where upstream groups them by spec only and writes a data manifest -- **probe-gated** on `rewrites_keep_manifest_content`, dead code on the fork from `maintenance/2026-11-29` (#315) |
+| `_meta` | `deletes.py:104` | A **property**, not a method. Labels a manifest `content: deletes`, which stock `ManifestWriterV2` will not do |
 
-**Four overrides are fallbacks for what only the maintenance fork does**,
+**Five overrides are fallbacks for what only the maintenance fork does**,
 each gated on a behavioural probe so it stands down where the library behaves:
 `evolution.py`'s `_summary` and `_manifests` (ZMBNI-83), `committer.py`'s
-`_validate_concurrency` (#239) and `deletes.py`'s `_manifests` (#315). The probe is what stops two copies drifting:
+`_validate_concurrency` (#239), and `deletes.py`'s `_manifests` (#315) and
+`_existing_manifests` (#9). The probe is what stops two copies drifting:
 it measures the library, not our override, so a fallback cannot mask a library
 that has been fixed. Each is exercised on the fork by forcing its probe false
 (`tests/test_evolution.py`,
 `test_both_validation_paths_pass_an_unrelated_append_and_refuse_a_touched_file`, and
-`test_a_removed_delete_file_is_recorded_in_a_delete_manifest_under_the_removing_snapshot`),
+`test_a_removed_delete_file_is_recorded_in_a_delete_manifest_under_the_removing_snapshot`, and
+`test_a_split_keeps_the_delete_that_still_applies`),
 and for real by the `consumer` CI leg on stock.
 
 This section said "`evolution.py` now overrides nothing" from ZMBNI-58 until
@@ -160,14 +163,16 @@ three `_snapshot_id`, two `_compression` and one `_transaction` read
 (`_deleted_entries` and `_delete_manifest_writer`), and in the
 `rewrites_keep_manifest_content` probe's subclass two `_parent_snapshot_id`, one
 `_transaction`, two `_io`, one `_snapshot_id` and one `_deleted_data_files`. They
-are listed here rather than added to totals that were never re-derived. The other totals are this
+are listed here rather than added to totals that were never re-derived. #9
+added, in `_RemoveDeleteFiles._existing_manifests`' fallback, one `_transaction`,
+one `_target_branch`, two `_io` and one `_deleted_data_files`, on the same terms. The other totals are this
 document's earlier counts, carried forward: a `self.<name>` grep over `src/`
 gives lower numbers for several (15 for `_transaction` before #239), so they
 were counted some other way that was not recorded, and are not re-derived here.
 
 Counts are code references only, excluding prose. `_compression` was absent from
 an earlier revision of this list — read at `evolution.py:191` and `:248`,
-`manifests.py:270`, `testing.py:273` and, since #315, `deletes.py:129` and `:137`
+`manifests.py:270`, `testing.py:273` and, since #315, `deletes.py:131` and `:139`
 (re-derived 2026-11-29; the earlier list named three `evolution.py` lines), every
 one of them passing `avro_compression=` to a manifest writer. Missing it is exactly the failure this
 subsection warns about: it appears in no import, so an audit that greps imports
@@ -186,7 +191,7 @@ everything else here.
 |---|---|---|
 | `Transaction._apply(...)` | `evolution.py:422` | Apply an `AddPartitionSpecUpdate` plus its `AssertTableUUID` in one commit |
 | `hasattr(io, "_initialize_fs")` then `io._initialize_fs(...)` | `orphans.py:216-217` | The fsspec filesystem needed to **list** storage; `FileIO` exposes open/delete and no listing. Guarded — a non-PyArrow `FileIO` falls back rather than crashing |
-| `from pyiceberg.table.delete_file_index import DeleteFileIndex` | `deletes.py:208` | Answers "does this position delete still apply" with upstream's own index rather than a second implementation of the rule. Wrapped by `deletes.DeleteIndex`, which both the dangling check and the profile's per-file deletes (#288) read. Equality deletes do not go through it: it treats them as position deletes, missing that one under an unpartitioned spec is global and that it applies only strictly below its sequence number (#306). No underscore, and no public-API promise either |
+| `from pyiceberg.table.delete_file_index import DeleteFileIndex` | `deletes.py:347` | Answers "does this position delete still apply" with upstream's own index rather than a second implementation of the rule. Wrapped by `deletes.DeleteIndex`, which both the dangling check and the profile's per-file deletes (#288) read. Equality deletes do not go through it: it treats them as position deletes, missing that one under an unpartitioned spec is global and that it applies only strictly below its sequence number (#306). No underscore, and no public-API promise either |
 | `pyiceberg.table.delete_file_index._referenced_data_file_path` | `profile.py:91` | Whether a position delete is file-scoped by equal `file_path` bounds -- the test the index itself files a delete under, so `LiveFile.deleted_fraction` counts exactly the deletes the scan applies to one file alone. Java's `ContentFileUtil.referencedDataFile` is the same rule. The `referenced_data_file` property is read with `getattr` because stock 0.12.0 has none (only the fork adds it), so on stock only the bounds decide, as stock's own index does. A missing function raises `ImportError` the first time a plan weighs a file that has deletes; reimplementing it would read the path bounds' byte encoding here |
 | `RestCatalog._session` | `reporters.py` | The authenticated session for `POST .../tables/{table}/metrics`. PyIceberg has **no metrics endpoint at all** — its `Endpoints` class does not mention one and `RestCatalog` never posts one (`iceberg-python#847`, open) — so there is no public way to make an authenticated request to a catalog it is already talking to. The URL itself uses the public `RestCatalog.url()`. Building a second session from the same credentials was the alternative and would duplicate the OAuth2 client-credentials refresh for a second set of tokens. Guarded: absent means `TypeError` naming the cause, and the reporter only exists on a catalog that has both `url` and `_session`. **Deletes entirely** when PyIceberg implements metrics reporting |
 | `pyiceberg.io.fsspec.SCHEME_TO_FS["s3"/"s3a"/"s3n"]` replaced; `fsspec._s3` called; `fsspec.SIGNERS` read, and written for the probes' duration; `fsspec.S3RequestSigner` subclassed by the probes; `S3V4RestSigner._session` replaced | `signer.py`; `capabilities._s3_signer_registered_once`, `capabilities._s3_signing_overlaps` | 0.12's `_s3()` replaces the request signer on a client fsspec shares across threads and tables, leaving a window in which requests go out unsigned and get `403 AccessDenied`, and letting the last table loaded sign for all of them (ZMBNI-51). A catalog names `FsspecFileIO` by class path, so a subclass is never used and the registry is the only seam. The replacement calls the stock `_s3` for the client options and registers the signer once, on the session its clients come from. Its filesystems are shared through a weak map, not fsspec's instance cache, so each is released with the last table using it (#246). Guarded: `install()` refuses with `UnsupportedPyIceberg` unless every S3 entry is still the stock `_s3`, and stands down on a build that already signs once per signer -- established by `s3_signer_registered_once`, which builds two filesystems through `fsspec._s3` with different sign endpoints and presigns through each, not by the name of the fork's function (#245). Since #250 the signer runs behind an async handler on a daemon thread per call, because aiobotocore runs a synchronous `before-sign` handler inline on fsspec's one loop thread; every signer's `_session` is one shared `requests.Session`; and signed filesystems pass `config_kwargs["http_session_cls"]` as a subclass of aiobotocore's `AIOHTTPSession` whose `_get_session` hands each client a shared connector it does not own. That subclass reads `_sessions`, `_proxy_config`, `_exit_stack`, `_timeout`, `_verify`, `_cert_file`, `_key_file`, `_connector_args` and `_max_pool_connections`, overrides `_get_session`, holds `_sessions_lock` where it exists (aiobotocore 3.9.1 on) and reads `_sessions` again under it, as aiobotocore's own `_get_session` does (#260), calls `_create_connector`, and closes an abandoned connector with `_close()` / marks a forked child's `_closed`; aiobotocore floats with s3fs, so `_missing_internals` checks every name, and `AioConfig` accepting `http_session_cls`, first, and falls back to a pool per table with a warning. Stands down only where `s3_signing_overlaps` also holds, which holds a first filesystem's signer until a second filesystem's request is signed. **Deletes entirely**, probes included, when a release carries the fork's fixes |
@@ -444,7 +449,7 @@ fine**. Nothing below should be raised upstream without that step.
 | `_OverwriteFiles` → `_ReplaceFiles`, `_summary` relabel | `update_snapshot_summaries` still rejects `REPLACE` (`snapshots.py:354`) | probe: `replace_summary_supported = False` |
 | `_manifests` for added-file specs | Upstream still writes every added file under `table_metadata.spec()` | source, `main` |
 | `_deleted_entries` no-ops | Metadata-only operations delete nothing; this is the extension point used as intended | — |
-| `_existing_manifests` refusal | On stock, and on fork tags before `maintenance/2026-11-29`, its rewrite asks `new_manifest_writer` for `DATA`, so a partly emptied delete manifest would be relabelled. From that tag the fork keeps the content (#315); the refusal stays because nothing plans a split until #9 | source, fork `maintenance/2026-11-23`; probe `rewrites_keep_manifest_content`, fork `maintenance/2026-11-29` |
+| `_existing_manifests` fallback | On stock, and on fork tags before `maintenance/2026-11-29`, the library rewrites a partly emptied delete manifest through `new_manifest_writer(spec)`, labelled `DATA`. From that tag the fork keeps the content (#315), and the override is `super()` there. It refused the rewrite until #9 split such manifests | source, fork `maintenance/2026-11-23`; probe `rewrites_keep_manifest_content`, fork `maintenance/2026-11-29` |
 | `_RemoveDeleteFiles._manifests` | On stock, and on fork tags before `maintenance/2026-11-29`, `_write_delete_manifest` writes a delete file's removal entry into a data manifest (#315) | probe `rewrites_keep_manifest_content = False` on both; Spark's `entries` table listed no removed delete file |
 | `_SnapshotProducer` | Probe only; dies with ZMBNI-38 | — |
 | `_CommitDeleteFiles`, `_meta` | PyIceberg 0.12.0 cannot commit position deletes into a delete manifest | probe, as above |

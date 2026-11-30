@@ -170,6 +170,7 @@ NO_COMMIT_UNITS: dict[str, str] = {
     "removable-bytes": BY,
     "stuck": FILE,
     "manifests-dropped": MANIFEST,
+    "manifests-rewritten": MANIFEST,
     "files-removed": FILE,
     "bytes-removed": BY,
     "manifests-before": MANIFEST,

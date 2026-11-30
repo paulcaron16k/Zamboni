@@ -23,6 +23,19 @@ Two categories beyond the usual set, because this tool deletes files:
 
 ### BREAKING
 
+- **`remove-dangling-deletes` now removes dangling delete files that share a
+  delete manifest with one that still applies** (#9). It used to drop whole
+  delete manifests only, and reported those files as `stuck`; it now splits
+  such a manifest, rewriting the delete files that still apply into a new
+  delete manifest with their sequence numbers unchanged. So a nightly run
+  unreferences delete files it used to keep, and the next expiry and orphan
+  removal free their bytes. Nothing it keeps is lost: after the commit it
+  checks that every delete file it did not mean to remove is still live, and
+  raises `DanglingDeleteError` naming any that is not. `stuck` stays in
+  `--json`, now always 0, beside a new `manifests_rewritten` counter.
+  `zamboni engines` declares the operation FULL on the local engine and on
+  Spark, which runs the same removal.
+
 - **A catalog URI with credentials in it is refused** (#211). A `uri` like
   `https://user:password@catalog/catalog` in `zamboni.yml`, `ZAMBONI_URI`
   (including from `.env`) or `--uri` now stops the run with exit 2 before

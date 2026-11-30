@@ -189,11 +189,12 @@ def test_support_is_three_valued_in_practice_not_just_in_theory():
     """If every declaration were FULL or UNSUPPORTED the third state would be
     dead weight. These are the real ones, from the engine comparison.
 
-    Local dangling-delete removal drops whole delete manifests only, on
-    every build, until #9 splits one (#310). The two `expire` declarations
-    are PARTIAL on every build too.
+    Local compaction refuses a table with equality deletes on every build
+    that cannot read them, which is every build measured (README probe
+    table). The two `expire` declarations are PARTIAL on every build too.
+    Local dangling-delete removal was the example here until #9 made it FULL.
     """
-    local = LocalMaintainer.capabilities().of(Operation.REMOVE_DANGLING_DELETES).support
+    local = LocalMaintainer.capabilities().of(Operation.COMPACT).support
     assert local is Support.PARTIAL
     assert TrinoMaintainer.capabilities().of(Operation.EXPIRE).support is Support.PARTIAL
     assert SparkMaintainer.capabilities().of(Operation.EXPIRE).support is Support.PARTIAL
@@ -561,36 +562,26 @@ def local_with(monkeypatch, **overrides):
     return LocalMaintainer.capabilities()
 
 
-@pytest.mark.parametrize("writable", [True, False])
-def test_dangling_deletes_is_partial_whatever_the_writer_can_do(monkeypatch, writable):
-    """#310: a build that can write a delete manifest was declared FULL,
-    claiming a rewrite nothing performs. The probe now picks only the reason;
-    whether the removal splits a manifest is checked against the removal
-    itself in test_deletes.py."""
-    support = local_with(monkeypatch, delete_manifests_writable=writable).of(
-        Operation.REMOVE_DANGLING_DELETES
-    )
+@pytest.mark.parametrize(
+    ("writable", "keeps_content"), [(True, True), (True, False), (False, False)]
+)
+def test_dangling_deletes_is_full_whichever_code_splits_the_manifest(
+    monkeypatch, writable, keeps_content
+):
+    """#9: every usable build splits a partially dangling delete manifest; the
+    probes choose only whose writer and whose rewrite do it. Whether the
+    removal really splits one is checked against the removal itself in
+    test_deletes.py."""
+    support = local_with(
+        monkeypatch,
+        delete_manifests_writable=writable,
+        rewrites_keep_manifest_content=keeps_content,
+    ).of(Operation.REMOVE_DANGLING_DELETES)
 
-    assert support.support is Support.PARTIAL
+    assert support.support is Support.FULL
     assert support.can_preview
-    assert "#9" in support.limitations[0]
-    assert not any("partially dangling" in inv for inv in support.invariants)
-
-
-def test_the_dangling_limitation_gives_the_reason_the_probe_found(monkeypatch):
-    """Two builds, two different reasons for the same limitation. Stock
-    PyIceberg cannot write a delete manifest; the fork can and Zamboni does
-    not yet. Saying the first on the fork would be false."""
-    cannot = local_with(monkeypatch, delete_manifests_writable=False).of(
-        Operation.REMOVE_DANGLING_DELETES
-    )
-    can = local_with(monkeypatch, delete_manifests_writable=True).of(
-        Operation.REMOVE_DANGLING_DELETES
-    )
-
-    assert "cannot write a delete manifest" in cannot.limitations[0]
-    assert "cannot write" not in can.limitations[0]
-    assert "can write a delete manifest" in can.limitations[0]
+    assert not support.limitations
+    assert any("partially dangling" in inv for inv in support.invariants)
 
 
 def test_compaction_becomes_full_when_equality_deletes_are_readable(monkeypatch):
@@ -630,9 +621,11 @@ def test_streaming_writes_are_declared_when_available(monkeypatch):
 
 def test_the_declaration_names_the_installed_version(monkeypatch):
     """So a bug report quoting `zamboni engines` carries the deciding fact."""
-    caps = local_with(monkeypatch, version="9.9.9", delete_manifests_writable=False)
+    caps = local_with(monkeypatch, version="9.9.9", equality_deletes_readable=False)
 
-    assert "9.9.9" in caps.of(Operation.REMOVE_DANGLING_DELETES).limitations[0]
+    # Compaction's equality-delete limitation; dangling-delete removal carried
+    # the version until #9 made it FULL, with no limitation left to name it.
+    assert any("9.9.9" in text for text in caps.of(Operation.COMPACT).limitations)
 
 
 def test_the_warehouse_limitation_is_not_probe_derived(monkeypatch):

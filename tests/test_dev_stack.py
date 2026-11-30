@@ -1149,6 +1149,87 @@ def test_spark_reads_a_dangling_delete_removal_as_a_removed_delete_file(
 
 
 @pytest.mark.spark
+@pytest.mark.parametrize("writer", ["library", "zamboni"])
+def test_spark_reads_a_split_delete_manifest(spark_env, session, request, monkeypatch, writer):
+    """#9: Spark reads the delete manifest a split leaves exactly as before.
+
+    One delete manifest holds a position delete per partition; partition b's
+    data is then deleted, so b's delete dangles while a's still applies. After
+    the split Spark must read the same rows, see a's delete as the one live
+    delete file, and find every manifest the removal added labelled as deletes.
+
+    Twice: as the build does it, and with both probes forced false, which is
+    stock PyIceberg's path -- Zamboni's own rewrite through its own writer.
+    """
+    from dataclasses import replace
+
+    from zamboni import deletes
+    from zamboni.capabilities import detect
+    from zamboni.deletes import DanglingDeleteCleaner
+    from zamboni.testing import write_position_deletes
+
+    if writer == "zamboni":
+        forced = replace(
+            detect(), delete_manifests_writable=False, rewrites_keep_manifest_content=False
+        )
+        monkeypatch.setattr(deletes, "detect", lambda: forced)
+    elif not detect().rewrites_keep_manifest_content:
+        pytest.skip("this build does not rewrite a delete manifest as one itself")
+
+    namespace = f"zs9_{uuid.uuid4().hex[:8]}"
+    session.catalog.create_namespace(namespace)
+    request.addfinalizer(lambda: _drop_namespace(session, namespace))
+    identifier = f"{namespace}.events"
+    tbl = session.catalog.create_table(
+        identifier, schema=SCHEMA, partition_spec=SPEC, properties={"format-version": "2"}
+    )
+    tbl.append(
+        pa.table(
+            {
+                "id": pa.array(range(8), type=pa.int32()),
+                "category": pa.array(["a"] * 4 + ["b"] * 4, type=pa.string()),
+            },
+            schema=ARROW,
+        )
+    )
+    tbl.refresh()
+    by_partition = {task.file.partition[0]: task.file.file_path for task in tbl.scan().plan_files()}
+    assert sorted(by_partition) == ["a", "b"]
+    assert write_position_deletes(tbl, {path: [0] for path in by_partition.values()}) == 2
+    tbl.refresh()
+    tbl.delete("category == 'b'")
+
+    spark = spark_maintainer(spark_env, session).connect()
+
+    def ids() -> list[int | None]:
+        # None sorts last rather than failing the sort: a delete file read as
+        # data comes back as rows with no id, and that is the failure to report.
+        spark.sql(f"REFRESH TABLE iceberg.{identifier}")
+        rows = spark.sql(f"SELECT id FROM iceberg.{identifier}").collect()
+        return sorted((row[0] for row in rows), key=lambda v: (v is None, v or 0))
+
+    before = ids()
+    assert len(before) == 3, "a's position delete did not apply: this proves nothing"
+
+    result = DanglingDeleteCleaner(dry_run=False).run(session.table(identifier))
+    assert (result.removed, len(result.report.manifests_rewritten)) == (1, 1)
+
+    assert ids() == before, "splitting the delete manifest changed what Spark reads"
+    live = spark.sql(
+        "SELECT data_file.file_path, data_file.content "
+        f"FROM iceberg.{identifier}.entries WHERE status != 2 AND data_file.content != 0"
+    ).collect()
+    assert [row[1] for row in live] == [1], "Spark does not see exactly one live position delete"
+    assert by_partition["a"] not in {row[0] for row in live}, "a data file read as a delete"
+    added = spark.sql(
+        "SELECT content, existing_delete_files_count, deleted_delete_files_count "
+        f"FROM iceberg.{identifier}.manifests WHERE added_snapshot_id = {result.snapshot_id}"
+    ).collect()
+    assert {row[0] for row in added} == {1}, "the removal added a manifest Spark reads as data"
+    assert (sum(row[1] for row in added), sum(row[2] for row in added)) == (1, 1)
+
+
+@pytest.mark.spark
 def test_zorder_is_accepted_by_the_server(spark_env, session, spark_table):
     """The one thing Spark does that Trino cannot, so nothing else can cover it.
 

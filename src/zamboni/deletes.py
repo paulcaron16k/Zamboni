@@ -26,19 +26,21 @@ Two upstream facts shape the design, both verified against 0.11.1 and main:
 3. A partly emptied manifest is rewritten by
    ``_OverwriteFiles._existing_manifests``. On stock 0.12.0 that asks
    ``new_manifest_writer(spec)`` for the default content, DATA, and
-   ``ManifestWriterV2.content()`` returns DATA unconditionally anyway, so no
-   delete manifest can be written at all. The maintenance fork can write one
-   (#240, probed as ``delete_manifests_writable``), and from
-   ``maintenance/2026-11-29`` its rewrite keeps the manifest's content (#315,
-   probed as ``rewrites_keep_manifest_content``). Zamboni still drops a delete
-   manifest **whole** or leaves it alone, never rewrites it: where the library
-   would label the rewrite as data, a reader would treat position deletes as
-   rows, and where it would not, splitting one is #9, not done.
+   ``ManifestWriterV2.content()`` returns DATA unconditionally anyway, so a
+   delete manifest rewritten there claims to hold data files, and a reader
+   treats its position deletes as rows. The maintenance fork from
+   ``maintenance/2026-11-29`` keeps the manifest's content (#315, probed as
+   ``rewrites_keep_manifest_content``). Where it does not,
+   :meth:`_RemoveDeleteFiles._existing_manifests` rewrites the manifest
+   itself, through the same writer as point 2.
 
-Hence the contract: a delete file is removed only when *every* live entry in
-its manifest is also dangling. Anything else is reported as retained, with the
-reason. Reclaiming less is the conservative error; the alternative is silent
-metadata corruption.
+Hence a partially dangling delete manifest is **split** (#9): its dangling
+files are removed, and the files that still apply are rewritten into a new
+delete manifest as EXISTING entries, keeping their sequence numbers and the
+snapshot that added them -- a delete applies by sequence number, so a rewrite
+that changed one would change which rows it deletes. After the commit,
+:class:`DanglingDeleteCleaner` checks that every delete file it did not mean to
+remove is still live, since losing one brings its deleted rows back.
 
 Whether a position delete still applies is not decided here. That question is
 answered by ``pyiceberg.table.delete_file_index``, which is the same code the
@@ -146,12 +148,13 @@ class _RemoveDeleteFiles(_ReplaceFiles):
     but no snapshot says it was removed, so incremental readers never learn and
     the summary totals are wrong.
 
-    Recording them is not enough on its own: the library writes those entries
-    as data manifests unless it labels manifests by what they hold, which the
-    ``rewrites_keep_manifest_content`` probe establishes. Where it does not,
-    :meth:`_manifests` holds the delete files' entries back from it and writes
-    them itself (#315). Where it does, that override stands down, so the two
-    cannot drift apart.
+    Recording them is not enough on its own: the library writes those entries,
+    and rewrites a partly emptied manifest, as data manifests unless it labels
+    manifests by what they hold, which the ``rewrites_keep_manifest_content``
+    probe establishes. Where it does not, :meth:`_manifests` holds the delete
+    files' entries back from it and writes them itself (#315), and
+    :meth:`_existing_manifests` rewrites the delete manifests itself (#9).
+    Where it does, both overrides stand down, so the two cannot drift apart.
     """
 
     #: Collects the delete files' removal entries while :meth:`_manifests`
@@ -218,35 +221,51 @@ class _RemoveDeleteFiles(_ReplaceFiles):
             manifests.append(writer.to_manifest_file())
         return manifests
 
-    def _existing_manifests(self):
-        """Refuse to rewrite a partly emptied delete manifest.
+    def _existing_manifests(self) -> list[ManifestFile]:
+        """The parent's manifests, less the removed files, each keeping its content.
 
-        On stock 0.12.0 and fork tags before ``maintenance/2026-11-29``, the
-        library rewrites one as a data manifest, which is metadata corruption.
-        Where ``rewrites_keep_manifest_content`` holds it would not, but
-        planning never asks for a split: that is #9. Planning only ever hands us
-        whole manifests, so this should be unreachable -- it is here because
-        "should be unreachable" is exactly what a silent corruption looks like
-        in hindsight.
+        Stands down where the library already rewrites a manifest with the
+        content it was written with. Otherwise this is upstream's loop with one
+        change, the writer: a delete manifest is rewritten through
+        :func:`_delete_manifest_writer`, never ``new_manifest_writer(spec)``,
+        whose default content is DATA. Upstream's partition pruning is left
+        out, which reads every manifest rather than skipping some and decides
+        nothing: an entry is removed by identity with ``_deleted_data_files``.
         """
+        if detect().rewrites_keep_manifest_content:
+            return super()._existing_manifests()
+
         snapshot = self._transaction.table_metadata.snapshot_by_name(name=self._target_branch)
-        if snapshot is not None:
-            for manifest in snapshot.manifests(io=self._io):
-                if manifest.content == ManifestContent.DATA:
-                    continue
-                live = manifest.fetch_manifest_entry(io=self._io, discard_deleted=True)
-                removed = [e for e in live if e.data_file in self._deleted_data_files]
-                if removed and len(removed) != len(live):
-                    why = (
-                        "Zamboni does not split a delete manifest yet (#9)"
-                        if detect().rewrites_keep_manifest_content
-                        else "PyIceberg would label it a data manifest"
+        if snapshot is None:
+            return []
+        kept: list[ManifestFile] = []
+        for manifest in snapshot.manifests(io=self._io):
+            live = manifest.fetch_manifest_entry(io=self._io, discard_deleted=True)
+            survivors = [e for e in live if e.data_file not in self._deleted_data_files]
+            if len(survivors) == len(live):
+                kept.append(manifest)
+                continue
+            if not survivors:
+                continue
+            spec = self.spec(manifest.partition_spec_id)
+            writer = (
+                self.new_manifest_writer(spec)
+                if manifest.content == ManifestContent.DATA
+                else _delete_manifest_writer(self, spec)
+            )
+            with writer:
+                for entry in survivors:
+                    writer.add_entry(
+                        ManifestEntry.from_args(
+                            status=ManifestEntryStatus.EXISTING,
+                            snapshot_id=entry.snapshot_id,
+                            sequence_number=entry.sequence_number,
+                            file_sequence_number=entry.file_sequence_number,
+                            data_file=entry.data_file,
+                        )
                     )
-                    raise DanglingDeleteError(
-                        f"{manifest.manifest_path}: refusing to rewrite a partially-emptied "
-                        f"delete manifest -- {why}."
-                    )
-        return super()._existing_manifests()
+            kept.append(writer.to_manifest_file())
+        return kept
 
 
 @dataclass(frozen=True)
@@ -261,10 +280,6 @@ class DeleteManifest:
     def fully_dangling(self) -> bool:
         return bool(self.dangling) and len(self.dangling) == len(self.live)
 
-    @property
-    def bytes_removable(self) -> int:
-        return sum(f.file_size_in_bytes for f in self.dangling) if self.fully_dangling else 0
-
 
 @dataclass
 class DanglingReport:
@@ -272,8 +287,14 @@ class DanglingReport:
     delete_files: int = 0
     dangling_files: int = 0
     removable: list[DataFile] = field(default_factory=list)
+    #: Delete manifests every live entry of which is dangling: dropped whole.
     manifests_dropped: list[str] = field(default_factory=list)
-    #: Dangling, but sharing a manifest with a delete file that still applies.
+    #: Delete manifests holding dangling files and files that still apply:
+    #: rewritten around the latter (#9).
+    manifests_rewritten: list[str] = field(default_factory=list)
+    #: Dangling but retained. Empty since #9 splits a partially dangling
+    #: manifest; kept so ``--json`` keeps its ``stuck`` counter, which a
+    #: consumer may alert on.
     stuck: list[DataFile] = field(default_factory=list)
 
     @property
@@ -288,14 +309,10 @@ class DanglingReport:
         ]
         if self.removable:
             lines.append(
-                f"  {len(self.removable)} removable ({human_bytes(self.removable_bytes)}) "
-                f"in {len(self.manifests_dropped)} whole manifest(s)"
-            )
-        if self.stuck:
-            lines.append(
-                f"  {len(self.stuck)} dangling file(s) retained: their manifest also holds "
-                "a delete file that still applies, and Zamboni does not split a delete "
-                "manifest (#9)"
+                f"  {len(self.removable)} removable ({human_bytes(self.removable_bytes)}): "
+                f"{len(self.manifests_dropped)} manifest(s) dropped whole, "
+                f"{len(self.manifests_rewritten)} rewritten around the delete files that "
+                "still apply"
             )
         return "\n".join(lines)
 
@@ -422,13 +439,33 @@ def find_dangling(tbl: Table, *, assuming_rewritten: Set[str] = frozenset()) -> 
         # Not `manifest`: that name is the ManifestFile from the loop above, and
         # rebinding it to a different type here reads as the same thing.
         grouped = DeleteManifest(path=path, live=tuple(delete_files), dangling=dangling)
+        if not grouped.dangling:
+            continue
+        report.removable.extend(dangling)
         if grouped.fully_dangling:
-            report.removable.extend(dangling)
             report.manifests_dropped.append(path)
         else:
-            report.stuck.extend(dangling)
+            report.manifests_rewritten.append(path)
 
     return report
+
+
+def _live_delete_paths(tbl: Table) -> set[str]:
+    """Paths of the delete files the current snapshot references.
+
+    Decided by each entry's content, as :func:`find_dangling` does, not by its
+    manifest's label: a delete file another writer filed in a data manifest
+    still applies.
+    """
+    snapshot = tbl.current_snapshot()
+    if snapshot is None:
+        return set()
+    return {
+        entry.data_file.file_path
+        for manifest in snapshot.manifests(io=tbl.io)
+        for entry in manifest.fetch_manifest_entry(io=tbl.io, discard_deleted=True)
+        if entry.data_file.content in DELETE_CONTENT
+    }
 
 
 @dataclass
@@ -452,10 +489,10 @@ class DeleteCleanupResult:
         """Counters only. See :class:`~zamboni.maintainers.Reportable`.
 
         `report.removable` and `report.stuck` are `list[DataFile]` -- PyIceberg
-        objects, deliberately reported as counts. `stuck` is the one worth a
-        consumer alerting on: dangling, but sharing a manifest with a delete file
-        that still applies, so it cannot be dropped without a delete-manifest
-        writer PyIceberg does not have.
+        objects, deliberately reported as counts. `stuck` counted dangling files
+        sharing a manifest with a delete file that still applies; since #9
+        splits such a manifest it is always 0, and stays in the output so a
+        consumer alerting on it keeps a counter to read.
         """
         return {
             "operation": "remove-dangling-deletes",
@@ -466,6 +503,7 @@ class DeleteCleanupResult:
             "removable_bytes": self.report.removable_bytes,
             "stuck": len(self.report.stuck),
             "manifests_dropped": len(self.report.manifests_dropped),
+            "manifests_rewritten": len(self.report.manifests_rewritten),
             "files_removed": self.removed,
             "bytes_removed": self.removed_bytes,
             "snapshot_id": self.snapshot_id,
@@ -511,6 +549,7 @@ class DanglingDeleteCleaner:
         # catalog; this one would need its own before the same argument applies.
         snapshot = tbl.current_snapshot()
         expected = snapshot.snapshot_id if snapshot else None
+        live_before = _live_delete_paths(tbl)
 
         tbl.refresh()
         current = tbl.current_snapshot()
@@ -541,12 +580,21 @@ class DanglingDeleteCleaner:
         result.snapshot_id = new_snapshot.snapshot_id if new_snapshot else None
 
         # The point of the operation, asserted rather than assumed: none of the
-        # removed files may still be referenced by the new snapshot.
-        still_there = {f.file_path for f in find_dangling(tbl).removable}
+        # removed files may still be referenced by the new snapshot, and every
+        # other delete file must be. A split manifest is rewritten, so a survivor
+        # lost there would bring the rows it deletes back -- the worse failure,
+        # and the one a check of the removed files alone would never see.
         removed_paths = {f.file_path for f in report.removable}
-        if still_there & removed_paths:
+        live_after = _live_delete_paths(tbl)
+        if live_after & removed_paths:
             raise DanglingDeleteError(
-                f"{report.identifier}: {len(still_there & removed_paths)} delete file(s) are "
+                f"{report.identifier}: {len(live_after & removed_paths)} delete file(s) are "
                 "still referenced after the commit"
+            )
+        if lost := (live_before - removed_paths) - live_after:
+            raise DanglingDeleteError(
+                f"{report.identifier}: {len(lost)} delete file(s) that still apply are no "
+                f"longer referenced after the commit, so the rows they delete are back: "
+                f"{', '.join(sorted(lost))}"
             )
         return result
