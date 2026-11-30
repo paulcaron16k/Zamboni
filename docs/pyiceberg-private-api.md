@@ -47,7 +47,8 @@ wrong.
 
 ### 2.1 Imported symbols
 
-Five symbols, at eight import statements (re-derived 2026-11-29 for #315, which added
+Five symbols, at eight import statements (line numbers re-derived 2026-11-30 for #318, which
+added no private import -- `ancestors_between_ids` and `ValidationException` are public -- ; 2026-11-29 for #315, which added
 the second `_OverwriteFiles` import in `capabilities.py`; 2026-10-28 for #240, which
 dropped `_FastAppendFiles`, line numbers again for #245, and first 2026-10-27 by walking every
 `ImportFrom` of a `pyiceberg` module in `src/` with `ast` and keeping the names
@@ -56,10 +57,10 @@ parenthesised, one-name-per-line imports).
 
 | Symbol | Imported by | What public API cannot do |
 |---|---|---|
-| `_OverwriteFiles` | `committer.py:31`, `capabilities.py:410`, `capabilities.py:1173`, `testing.py:55` | Base for `_ReplaceFiles`, and for `testing._CommitDeleteFiles`, which registers **position delete files** -- PyIceberg 0.12.0 cannot commit them into a delete manifest. `capabilities.py:1173` subclasses it inside the `rewrites_keep_manifest_content` probe, lifting only `_deleted_entries`' data-file filter (#315). Nothing public emits a `replace` snapshot |
-| `_SnapshotProducer` | `capabilities.py:410` **only** | Probed for the `operation` constructor argument. `evolution.py` names it in prose and does not import it |
-| `_dataframe_to_data_files` | `backends/duckdb_arrow.py:30`, `capabilities.py:661`, `capabilities.py:1284` | Computes the partition key **from the data**, so `bucket` works. `add_files` infers it from statistics |
-| `_validate_data_files_exist`, `_validate_no_new_deletes_for_data_files` | `committer.py:134` (`pyiceberg.table.update.validate`) | The two validators a rewrite needs, called by `_ReplaceFiles._validate_concurrency`'s fallback on a build whose own method also refuses unrelated appends (#239). Upstream's, so the rule they enforce is not re-implemented |
+| `_OverwriteFiles` | `committer.py:34`, `capabilities.py:431`, `capabilities.py:1321`, `testing.py:55` | Base for `_ReplaceFiles`, and for `testing._CommitDeleteFiles`, which registers **position delete files** -- PyIceberg 0.12.0 cannot commit them into a delete manifest. `capabilities.py:1321` subclasses it inside the `rewrites_keep_manifest_content` probe, lifting only `_deleted_entries`' data-file filter (#315). Nothing public emits a `replace` snapshot |
+| `_SnapshotProducer` | `capabilities.py:431` **only** | Probed for the `operation` constructor argument. `evolution.py` names it in prose and does not import it |
+| `_dataframe_to_data_files` | `backends/duckdb_arrow.py:30`, `capabilities.py:689`, `capabilities.py:1432` | Computes the partition key **from the data**, so `bucket` works. `add_files` infers it from statistics |
+| `_validate_data_files_exist`, `_validate_no_new_deletes_for_data_files` | `committer.py:150` (`pyiceberg.table.update.validate`) | The two validators a rewrite needs, called by `_ReplaceFiles._validate_as_the_fork_does`, the fallback on a build whose own method also refuses unrelated appends (#239). Upstream's, so the rule they enforce is not re-implemented -- except the second's comparison, which misses deletes on stock and before fork `maintenance/2026-11-30`, and is re-implemented beside it where `rewrite_sees_concurrent_deletes` is false (#318, §2.3) |
 
 `PyArrowFileIO._initialize_fs` is **not** in this table: it is never imported, only
 reached as an attribute, and it is counted once in §2.6.
@@ -118,22 +119,23 @@ Six names. `git grep -nE "super\(\)\._"` finds the overrides that delegate;
 
 | Override | In | Why |
 |---|---|---|
-| `_summary()` | `committer.py:76`, `evolution.py:97` | `committer.py`: let PyIceberg compute the totals as an overwrite, then relabel the finished summary as whatever was asked for (the label half used to sit in `evolution.py`, correcting a hardcode here; ZMBNI-59). `evolution.py`: summarise added files under their own spec -- a **probe-gated fallback** that is `super()` wherever `added_files_honour_spec` holds (ZMBNI-83) |
-| `_validate_concurrency()` | `committer.py:96` | Let a rewrite commit over an append that landed while it ran, in a partition it never touched. Stock 0.12.0 refuses that ("Added data files were found matching the filter"); the fork does not (ZMBNI-79). A **probe-gated fallback**: `super()` wherever `rewrite_ignores_unrelated_append` holds, or the producer has a predicate; otherwise the fork's method with no predicate -- the commit-window checks plus the two validators in §2.1 (#239) |
+| `_summary()` | `committer.py:79`, `evolution.py:97` | `committer.py`: let PyIceberg compute the totals as an overwrite, then relabel the finished summary as whatever was asked for (the label half used to sit in `evolution.py`, correcting a hardcode here; ZMBNI-59). `evolution.py`: summarise added files under their own spec -- a **probe-gated fallback** that is `super()` wherever `added_files_honour_spec` holds (ZMBNI-83) |
+| `_validate_concurrency()` | `committer.py:99` | Two **probe-gated fallbacks**. First, let a rewrite commit over an append that landed while it ran, in a partition it never touched. Stock 0.12.0 refuses that ("Added data files were found matching the filter"); the fork does not (ZMBNI-79): `super()` wherever `rewrite_ignores_unrelated_append` holds, or the producer has a predicate; otherwise the fork's method with no predicate -- the commit-window checks plus the two validators in §2.1 (#239). Then, where `rewrite_sees_concurrent_deletes` is false, refuse a rewrite when a delete that landed meanwhile applies to a file it removes, which the library misses after any later commit and, for a global equality delete, always (#318). Stock 0.12.0 and fork tags before `maintenance/2026-11-30` miss it; from that tag the fork refuses and the check is not run. Every commit takes `_ReplaceFiles` on such a build, `snapshot_operation="overwrite"` included |
 | `_existing_manifests()` | `deletes.py:224` **only** | Rewrite a partly emptied delete manifest as a delete manifest, writing each survivor EXISTING with its sequence numbers and adding snapshot unchanged. Stock, and fork tags before `maintenance/2026-11-29`, rewrite it through `new_manifest_writer(spec)`, whose `content` defaults to `DATA`. A **probe-gated fallback**: `super()` where `rewrites_keep_manifest_content` holds, otherwise upstream's loop with `_delete_manifest_writer` for delete manifests and without its partition pruning (#9). Until #9 it refused the partial rewrite instead |
 | `_deleted_entries()` | `deletes.py:164`, `manifests.py:258` | `manifests.py`: a manifest rewrite deletes no entries. `deletes.py`: record delete files' removal as well as data files', under the removing snapshot's id (#315). It drops whole delete manifests only: splitting one is #9 (§2.2) |
 | `_manifests()` | `manifests.py:261`, `testing.py:261`, `evolution.py:159`, `deletes.py:195` | `evolution.py`: one added manifest per partition spec, where upstream writes one under `table_metadata.spec()` -- the second **probe-gated fallback** (ZMBNI-83), dead code on the fork. `deletes.py`: write delete files' removal entries into a delete manifest, where upstream groups them by spec only and writes a data manifest -- **probe-gated** on `rewrites_keep_manifest_content`, dead code on the fork from `maintenance/2026-11-29` (#315) |
 | `_meta` | `deletes.py:104` | A **property**, not a method. Labels a manifest `content: deletes`, which stock `ManifestWriterV2` will not do |
 
-**Five overrides are fallbacks for what only the maintenance fork does**,
+**Six fallbacks in five overrides cover what only the maintenance fork does**,
 each gated on a behavioural probe so it stands down where the library behaves:
 `evolution.py`'s `_summary` and `_manifests` (ZMBNI-83), `committer.py`'s
-`_validate_concurrency` (#239), and `deletes.py`'s `_manifests` (#315) and
-`_existing_manifests` (#9). The probe is what stops two copies drifting:
+`_validate_concurrency` (#239, and #318's check after it), and `deletes.py`'s
+`_manifests` (#315) and `_existing_manifests` (#9). The probe is what stops two copies drifting:
 it measures the library, not our override, so a fallback cannot mask a library
 that has been fixed. Each is exercised on the fork by forcing its probe false
 (`tests/test_evolution.py`,
-`test_both_validation_paths_pass_an_unrelated_append_and_refuse_a_touched_file`, and
+`test_both_validation_paths_pass_an_unrelated_append_and_refuse_a_touched_file`,
+`test_a_rewrite_is_refused_when_a_delete_for_its_files_landed_meanwhile`, and
 `test_a_removed_delete_file_is_recorded_in_a_delete_manifest_under_the_removing_snapshot`, and
 `test_a_split_keeps_the_delete_that_still_applies`),
 and for real by the `consumer` CI leg on stock.
@@ -165,7 +167,10 @@ three `_snapshot_id`, two `_compression` and one `_transaction` read
 `_transaction`, two `_io`, one `_snapshot_id` and one `_deleted_data_files`. They
 are listed here rather than added to totals that were never re-derived. #9
 added, in `_RemoveDeleteFiles._existing_manifests`' fallback, one `_transaction`,
-one `_target_branch`, two `_io` and one `_deleted_data_files`, on the same terms. The other totals are this
+one `_target_branch`, two `_io` and one `_deleted_data_files`, on the same terms. #318
+added, in `_ReplaceFiles._refuse_deletes_added_meanwhile`, one `_commit_window`, one
+`_deleted_data_files`, one `_transaction` (with its `_table`, as the #239 fallback
+already reads it) and two `_io`, on the same terms. The other totals are this
 document's earlier counts, carried forward: a `self.<name>` grep over `src/`
 gives lower numbers for several (15 for `_transaction` before #239), so they
 were counted some other way that was not recorded, and are not re-derived here.
@@ -198,13 +203,15 @@ everything else here.
 | `pyiceberg.io.pyarrow.truncate_upper_bound_text_string` replaced; `pyiceberg.utils.truncate.truncate_upper_bound_text_string` called by the probe | `truncate.py`; `capabilities._string_upper_bounds_encodable` | 0.12 rounds a truncated string upper bound up by incrementing its last code point, and from U+D7FF that is U+D800, a lone surrogate the bound's UTF-8 serialization then refuses: the write fails, and a compaction of a file group whose string maximum ends its truncated prefix in U+D7FF can never commit (#303). `StatsAggregator` is built inside `data_file_statistics_from_parquet_metadata`, so a subclass is never used; the name `StatsAggregator.max_as_bytes` looks up on each call is the only seam. The replacement steps over the surrogate block to U+E000, as the fork does. Guarded: `install()` stands down where the function that name holds (the library's own, once the mirror holds it) already returns an encodable bound for a prefix ending in U+D7FF, and otherwise refuses with `UnsupportedPyIceberg` unless the name holds the stock function or ours. It asks live, not through `detect()`: what the name holds is a fact about the process, while the probe cache is keyed on the build. The capability `string_upper_bounds_encodable` asks the library's definition, for `doctor`. Installed by `CatalogSession.__post_init__` beside the signer. target-iceberg carries the same (ELT-1472). **Deletes entirely**, probe included, when a release carries the fork's fix |
 
 **And the most fragile reach in the repository, which has no row above because it
-is not attribute access at all:** three probes depend on upstream's *source text*.
+is not attribute access at all:** four probes depend on upstream's *source text* or
+messages.
 
 | Reach | In | Breaks when |
 |---|---|---|
 | `"manifest_evaluator" in getsource(_OverwriteFiles._existing_manifests)` | `capabilities.py` | that method's body is refactored — and the needle matches a **local variable name** (`manifest_evaluators`), so a rename that changes no behaviour breaks it. Since ZMBNI-38 this can only *withdraw* pruning safety, never grant it: the behavioural probe runs regardless and decides |
-| `"does not yet support equality deletes" in getsource(pyiceberg.table)` | `capabilities.py:846-850` | an **error message** is reworded |
-| `inspect.signature(_dataframe_to_data_files).parameters["df"].annotation` | `capabilities.py:967` | a type annotation changes — **which it did**, see §3 |
+| `"does not yet support equality deletes" in getsource(pyiceberg.table)` | `capabilities.py:1180-1184` | an **error message** is reworded |
+| `inspect.signature(_dataframe_to_data_files).parameters["df"].annotation` | `capabilities.py:1434` | a type annotation changes — **which it did**, see §3 |
+| `"found new delete for replace data file" in str(exc)` | `capabilities.py:952` | `_validate_no_new_deletes_for_data_files`' **error message** is reworded. The probe then answers false and Zamboni's own check runs beside a library that no longer needs it, which only over-refuses (#318). It is matched because stock also refuses the probe's rewrite over its append (#239), with another message |
 
 Each fails *silently*, to its own safe direction, so the cost is a capability
 believed absent forever rather than a crash. That is the whole subject of
@@ -453,6 +460,7 @@ fine**. Nothing below should be raised upstream without that step.
 | `_RemoveDeleteFiles._manifests` | On stock, and on fork tags before `maintenance/2026-11-29`, `_write_delete_manifest` writes a delete file's removal entry into a data manifest (#315) | probe `rewrites_keep_manifest_content = False` on both; Spark's `entries` table listed no removed delete file |
 | `_SnapshotProducer` | Probe only; dies with ZMBNI-38 | — |
 | `_CommitDeleteFiles`, `_meta` | PyIceberg 0.12.0 cannot commit position deletes into a delete manifest | probe, as above |
+| `_refuse_deletes_added_meanwhile` | On stock, and on fork tags before `maintenance/2026-11-30`, `_validate_no_new_deletes_for_data_files` compares new deletes with the head's sequence number, so a delete followed by any other commit is missed, and `DeleteFileIndex` never matches a global equality delete against another spec's data file (#318). From that tag the fork does both, and the check is not run | probe `rewrite_sees_concurrent_deletes = False` on both; on the dev stack a rewrite committed over a global equality delete and Spark read the deleted row again |
 
 ### 6.2 Upstream is already building table maintenance
 

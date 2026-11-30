@@ -1149,6 +1149,86 @@ def test_spark_reads_a_dangling_delete_removal_as_a_removed_delete_file(
 
 
 @pytest.mark.spark
+@pytest.mark.parametrize("path", ["library", "fallback"])
+def test_spark_keeps_a_row_deleted_while_a_rewrite_ran(
+    spark_env, session, request, monkeypatch, path
+):
+    """#318, as found: a global equality delete lands while a rewrite runs.
+
+    The table drops its partitioning, a handle plans a rewrite of partition
+    b's file, a global equality delete of id 3 commits, then an unrelated
+    append. Committed, the rewrite carried id 3 at a sequence number the delete
+    does not reach, and Spark read it again. It must be refused, and Spark must
+    still not read it. "library" is the build's own validation with Zamboni's
+    check stood down; "fallback" stubs that validation out, so only
+    `_refuse_deletes_added_meanwhile` can refuse.
+    """
+    from dataclasses import replace
+
+    from pyiceberg.exceptions import ValidationException
+
+    import zamboni.capabilities as capabilities_module
+    from zamboni.committer import ReplaceCommitter
+    from zamboni.testing import write_equality_deletes
+
+    if path == "library":
+        if not capabilities_module.detect().rewrite_sees_concurrent_deletes:
+            pytest.skip("this build's own validation misses the delete: the fallback's case")
+        forced = replace(capabilities_module.detect(), rewrite_sees_concurrent_deletes=True)
+    else:
+        import pyiceberg.table.update.validate as validate
+
+        monkeypatch.setattr(
+            validate, "_validate_no_new_deletes_for_data_files", lambda *a, **k: None
+        )
+        forced = replace(capabilities_module.detect(), rewrite_sees_concurrent_deletes=False)
+    monkeypatch.setattr(capabilities_module, "detect", lambda: forced)
+
+    namespace = f"zs318_{uuid.uuid4().hex[:8]}"
+    session.catalog.create_namespace(namespace)
+    request.addfinalizer(lambda: _drop_namespace(session, namespace))
+    identifier = f"{namespace}.events"
+    tbl = session.catalog.create_table(
+        identifier, schema=SCHEMA, partition_spec=SPEC, properties={"format-version": "2"}
+    )
+    for i in range(2):
+        tbl.append(
+            pa.table(
+                {
+                    "id": pa.array([i * 4 + k for k in range(4)], type=pa.int32()),
+                    "category": pa.array(["a", "b", "a", "b"], type=pa.string()),
+                },
+                schema=ARROW,
+            )
+        )
+    with tbl.update_spec() as update:
+        update.remove_field("category")
+
+    planned = session.table(identifier)
+    doomed = [t.file for t in planned.scan().plan_files() if t.file.partition[0] == "b"]
+    write_equality_deletes(session.table(identifier), {"id": [3]})
+    session.table(identifier).append(
+        pa.table(
+            {"id": pa.array([100], type=pa.int32()), "category": pa.array(["a"])}, schema=ARROW
+        )
+    )
+
+    spark = spark_maintainer(spark_env, session).connect()
+
+    def ids() -> list[int]:
+        spark.sql(f"REFRESH TABLE iceberg.{identifier}").collect()
+        return sorted(row[0] for row in spark.sql(f"SELECT id FROM iceberg.{identifier}").collect())
+
+    expected = [0, 1, 2, 4, 5, 6, 7, 100]
+    assert ids() == expected, "Spark does not apply the delete: this proves nothing"
+
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        ReplaceCommitter().commit(planned, removed=doomed, added=doomed)
+
+    assert ids() == expected, "the deleted row is back"
+
+
+@pytest.mark.spark
 @pytest.mark.parametrize("writer", ["library", "zamboni"])
 def test_spark_reads_a_split_delete_manifest(spark_env, session, request, monkeypatch, writer):
     """#9: Spark reads the delete manifest a split leaves exactly as before.

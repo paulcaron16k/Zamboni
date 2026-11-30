@@ -52,6 +52,22 @@ Two categories beyond the usual set, because this tool deletes files:
 
 ### SAFETY
 
+- **A rewrite is refused when a delete for one of its files landed while it
+  ran** (#318). Compaction and partition evolution commit rewritten data files
+  at a sequence number above any delete committed meanwhile, so such a delete
+  stops applying to them and the rows it removed come back. PyIceberg's commit validation missed it in two cases:
+  - a delete followed by any other commit, because it compared with the
+    branch head's sequence number rather than the rewrite's starting one;
+  - a global equality delete, because its delete index matched one only
+    against data files of its own spec.
+
+  Reproduced on the dev stack, where Spark read a deleted row again. Fixed
+  in the maintenance fork (`maintenance/2026-11-30`, now pinned). On stock
+  PyIceberg and older fork tags, `_ReplaceFiles` runs its own check, gated on
+  a new probe, `rewrite sees concurrent deletes`. Such a run now exits 3 where
+  it used to commit. On those builds every commit goes through `_ReplaceFiles`,
+  including with `snapshot_operation="overwrite"`.
+
 - **`remove-dangling-deletes` no longer removes an equality delete that still
   applies after partition evolution** (#306). An equality delete written under
   an unpartitioned spec is global: it applies to data files of every spec,

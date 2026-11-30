@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pyarrow as pa
 import pytest
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.transforms import IdentityTransform
 
 from zamboni import CompactionConfig, MemoryMode, TableCompactor
 from zamboni.committer import (
@@ -530,3 +533,135 @@ def test_the_upsert_defect_needs_a_partition_spec(session):
         f"unpartitioned upsert returned {got}; the defect in #3758 is specific to a "
         "partition spec, so this must hold on every build"
     )
+
+
+# -- a delete that lands while a rewrite runs (#318) -----------------------
+
+#: How the delete that lands during the rewrite is written, and whether the
+#: rewrite must be refused. "elsewhere" deletes from the partition the rewrite
+#: does not touch, so refusing it would be an over-refusal.
+CONCURRENT_DELETES = {
+    "position": True,
+    "equality_partition": True,
+    "equality_global": True,
+    "equality_elsewhere": False,
+}
+
+
+def _a_delete_lands_while_a_rewrite_runs(session, kind: str):
+    """A rewrite of partition b's file is planned; then a delete and an append land.
+
+    The append makes the delete older than the branch head, which is what hid
+    every kind from the library's check. For "equality_global" the table first
+    drops its partitioning, so the delete is written under an unpartitioned
+    spec and applies to the old spec's files too. Returns the handle the
+    rewrite planned from and the file it removes.
+    """
+    from zamboni.testing import write_equality_deletes, write_position_deletes
+
+    spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")
+    )
+    tbl = session.catalog.create_table(
+        "db.c318", schema=SCHEMA, partition_spec=spec, properties={"format-version": "2"}
+    )
+    tbl.append(pa.concat_tables([batch(0, 4, "a"), batch(100, 4, "b")]))
+    if kind == "equality_global":
+        with tbl.update_spec() as update:
+            update.remove_field("category")
+
+    planned = session.table("db.c318")
+    (doomed,) = [t.file for t in planned.scan().plan_files() if t.file.partition[0] == "b"]
+
+    other = session.table("db.c318")
+    if kind == "position":
+        write_position_deletes(other, {doomed.file_path: [0]})
+    elif kind == "equality_partition":
+        write_equality_deletes(other, {"id": [100]}, partition={"category": "b"})
+    elif kind == "equality_elsewhere":
+        write_equality_deletes(other, {"id": [0]}, partition={"category": "a"})
+    else:
+        write_equality_deletes(other, {"id": [100]})
+    session.table("db.c318").append(batch(900, 1, "a"))
+    return planned, doomed
+
+
+def _force(monkeypatch, **probes) -> None:
+    from dataclasses import replace
+
+    import zamboni.capabilities as capabilities_module
+
+    forced = replace(capabilities_module.detect(), **probes)
+    monkeypatch.setattr(capabilities_module, "detect", lambda: forced)
+
+
+@pytest.mark.parametrize("kind", sorted(CONCURRENT_DELETES))
+@pytest.mark.parametrize("path", ["library", "fallback"])
+def test_a_rewrite_is_refused_when_a_delete_for_its_files_landed_meanwhile(
+    session, monkeypatch, path, kind
+):
+    """Committed over such a delete, the rewritten rows are at a sequence number
+    the delete no longer reaches, and the rows it removed come back (#318).
+
+    "library" stands Zamboni's check down and needs a build whose own
+    validation sees the delete; a build that does not skips. "fallback" stubs
+    the library's validator out, so only `_refuse_deletes_added_meanwhile` can
+    refuse -- on the fork the library would refuse first and the check would
+    prove nothing. Both must also let through a delete the rewrite's file does
+    not carry.
+    """
+    from pyiceberg.exceptions import ValidationException
+
+    from zamboni.capabilities import detect
+
+    if path == "library":
+        if not detect().rewrite_sees_concurrent_deletes:
+            pytest.skip("this build's own validation misses the delete: the fallback's case")
+        _force(monkeypatch, rewrite_sees_concurrent_deletes=True)
+    else:
+        import pyiceberg.table.update.validate as validate
+
+        monkeypatch.setattr(
+            validate, "_validate_no_new_deletes_for_data_files", lambda *a, **k: None
+        )
+        _force(monkeypatch, rewrite_sees_concurrent_deletes=False)
+
+    planned, doomed = _a_delete_lands_while_a_rewrite_runs(session, kind)
+    head = session.table("db.c318").metadata.current_snapshot_id
+
+    if CONCURRENT_DELETES[kind]:
+        with pytest.raises(ValidationException, match="found new delete for replace data file"):
+            ReplaceCommitter().commit(planned, removed=[doomed], added=[doomed])
+        assert session.table("db.c318").metadata.current_snapshot_id == head, "nothing committed"
+    else:
+        outcome = ReplaceCommitter().commit(planned, removed=[doomed], added=[doomed])
+        assert outcome.snapshot_id != head
+
+
+def test_the_overwrite_label_still_gets_the_check_where_the_library_misses_deletes(
+    session, monkeypatch
+):
+    """`snapshot_operation="overwrite"` takes the stock producer -- but not past a
+    concurrent delete on a build that misses one, where the check is in ours."""
+    import pyiceberg.table.update.validate as validate
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table.snapshots import Operation
+
+    monkeypatch.setattr(validate, "_validate_no_new_deletes_for_data_files", lambda *a, **k: None)
+    _force(monkeypatch, rewrite_sees_concurrent_deletes=False)
+    planned, doomed = _a_delete_lands_while_a_rewrite_runs(session, "equality_global")
+
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        ReplaceCommitter(snapshot_operation="overwrite").commit(
+            planned, removed=[doomed], added=[doomed]
+        )
+
+    _force(monkeypatch, rewrite_sees_concurrent_deletes=False)
+    tbl = session.table("db.c318")
+    # Read from the manifests: a scan refuses the table's equality delete.
+    (live,) = [f.data_file for f in profile_table(tbl).live_files if f.data_file.spec_id == 1]
+    outcome = ReplaceCommitter(snapshot_operation="overwrite").commit(
+        tbl, removed=[live], added=[live]
+    )
+    snapshot = session.table("db.c318").snapshot_by_id(outcome.snapshot_id)
+    assert snapshot.summary.operation == Operation.OVERWRITE, "the asked-for label is kept"
