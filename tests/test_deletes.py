@@ -244,62 +244,17 @@ def test_running_twice_is_a_no_op(session, mor_table):
     assert session.table("db.mor").current_snapshot().snapshot_id == snapshot
 
 
-# -- the manifest-content limitation -------------------------------------
+# -- splitting a partially dangling delete manifest (#9) -----------------
 
 
-def test_a_partially_dangling_manifest_is_retained_not_rewritten(session, mor_table, monkeypatch):
-    """Nothing splits a delete manifest yet (#9), so a mixed one must be left.
+def _partially_dangling(session, partitioned):
+    """One delete manifest holding a delete that applies and one that does not.
 
-    PyIceberg's rewrite of a partly emptied manifest would stamp
-    ``content: data``, on the fork as on stock, and a reader would then treat
-    position deletes as rows. Reclaiming less is the only safe answer
-    available.
+    A position delete in each of two partitions lands in one delete manifest;
+    then partition b's data is deleted, so b's delete applies to nothing while
+    a's still applies. Returns the table, the delete that must stay, and the
+    one that must go.
     """
-    from zamboni.deletes import DeleteManifest
-
-    TableCompactor(session, "db.mor", CompactionConfig()).execute()
-    tbl = session.table("db.mor")
-
-    # Pretend the manifest also holds a delete file that still applies.
-    real = DeleteManifest.fully_dangling.fget
-    monkeypatch.setattr(
-        DeleteManifest,
-        "fully_dangling",
-        property(lambda self: False if self.dangling else real(self)),
-    )
-
-    report = find_dangling(tbl)
-    assert report.dangling_files == 1
-    assert report.removable == []
-    assert len(report.stuck) == 1
-    assert "does not split a delete manifest (#9)" in report.describe()
-
-    result = DanglingDeleteCleaner().run(tbl)
-    assert result.removed == 0
-    assert delete_files(session.table("db.mor")), "a stuck delete file was removed anyway"
-
-
-@pytest.mark.parametrize("writable", [True, False], ids=["writer-can", "writer-cannot"])
-def test_the_declaration_matches_what_removal_does_to_a_partially_dangling_manifest(
-    session, partitioned, writable
-):
-    """#310: the declaration is checked against the operation, not its own text.
-
-    A real partially dangling delete manifest: a position delete in each of
-    two partitions lands in one delete manifest, then partition b's data is
-    deleted, so b's delete applies to nothing while a's still applies. Run
-    the removal and look. FULL promises the dangling file goes and the live
-    one stays; anything less must be declared as less.
-
-    Parametrized over the delete-manifest probe because the declaration is
-    computed from it, while what the removal does is not. A build that can
-    write a delete manifest was declared FULL, but nothing here split one.
-    """
-    from dataclasses import replace
-
-    from zamboni.capabilities import detect
-    from zamboni.maintainers import Support
-    from zamboni.maintainers.local import dangling_delete_support
     from zamboni.testing import write_position_deletes
 
     by_partition: dict = {}
@@ -316,63 +271,182 @@ def test_the_declaration_matches_what_removal_does_to_a_partially_dangling_manif
         if m.content == ManifestContent.DELETES
     ]
     assert len(delete_manifests) == 1, "expected both delete files in one delete manifest"
+    (kept,) = (f for f in delete_files(tbl) if f.partition[0] == "a")
+    (gone,) = (f for f in delete_files(tbl) if f.partition[0] == "b")
+    return tbl, kept, gone
+
+
+def _force_removal_path(monkeypatch, path) -> list[str]:
+    """Force the probes to choose ``path``, and record the writers it uses.
+
+    Skips a forced True the build cannot honour. The list it returns names the
+    class of every writer ``_delete_manifest_writer`` hands out, so a test can
+    tell which code ran instead of trusting its parametrisation.
+    """
+    from dataclasses import replace
+
+    from zamboni import deletes
+    from zamboni.capabilities import detect
+
+    forced = REMOVAL_WRITERS[path]
+    actual = detect()
+    for probe, value in forced.items():
+        if value and not getattr(actual, probe):
+            pytest.skip(f"this build answers {probe} false, so the {path} path cannot run on it")
+    monkeypatch.setattr(deletes, "detect", lambda: replace(actual, **forced))
+
+    taken: list[str] = []
+    real_writer = deletes._delete_manifest_writer
+    monkeypatch.setattr(
+        deletes,
+        "_delete_manifest_writer",
+        lambda producer, spec: taken.append(type(w := real_writer(producer, spec)).__name__) or w,
+    )
+    return taken
+
+
+def test_a_partially_dangling_manifest_is_planned_as_a_split(session, partitioned):
+    """The dangling file is removable, and its manifest is rewritten, not dropped."""
+    tbl, _, gone = _partially_dangling(session, partitioned)
+
     report = find_dangling(tbl)
-    assert (report.delete_files, report.dangling_files) == (2, 1), "not partially dangling"
+
+    assert (report.delete_files, report.dangling_files) == (2, 1)
+    assert report.removable == [gone]
+    assert (len(report.manifests_dropped), len(report.manifests_rewritten)) == (0, 1)
+    assert report.stuck == []
+    assert "0 manifest(s) dropped whole, 1 rewritten" in report.describe()
+
+
+@pytest.mark.parametrize("path", REMOVAL_WRITERS)
+def test_a_split_keeps_the_delete_that_still_applies(session, partitioned, monkeypatch, path):
+    """The whole hazard of #9: the surviving delete must stay a delete, unchanged.
+
+    Rewritten into a manifest labelled ``data``, a reader takes its position
+    deletes for rows; with a new sequence number, it applies to different
+    data. So the survivor is read back from the new snapshot: in a delete
+    manifest by the manifest list and the avro header, EXISTING, with the
+    sequence numbers and adding snapshot it had. The rows a scan returns must
+    not change, and the removed file is recorded as removed by this snapshot.
+    """
+    from pyiceberg.avro.file import AvroFile
+    from pyiceberg.manifest import ManifestEntry, ManifestEntryStatus
+
+    taken = _force_removal_path(monkeypatch, path)
+    tbl, kept, gone = _partially_dangling(session, partitioned)
+    (before,) = (
+        e
+        for m in tbl.current_snapshot().manifests(io=tbl.io)
+        for e in m.fetch_manifest_entry(io=tbl.io, discard_deleted=True)
+        if e.data_file == kept
+    )
+    rows_before = live_ids(tbl)
+
+    result = DanglingDeleteCleaner(dry_run=False).run(tbl)
+
+    # The fallback writes two delete manifests -- the rewrite and the removal
+    # record -- and the library path none.
+    assert (
+        taken
+        == {
+            "library": [],
+            "fallback-library-writer": ["ManifestWriterV2"] * 2,
+            "fallback-own-writer": ["_DeleteManifestWriter"] * 2,
+        }[path]
+    )
+    assert result.removed == 1
+    after = session.table("db.partitioned")
+    snapshot = after.current_snapshot()
+    survivors, removals = [], []
+    for manifest in snapshot.manifests(io=after.io):
+        entries = manifest.fetch_manifest_entry(io=after.io, discard_deleted=False)
+        holds = {e.data_file.content == DataFileContent.DATA for e in entries}
+        assert holds == {manifest.content == ManifestContent.DATA}, (
+            f"{manifest.manifest_path} is labelled {manifest.content.name} but holds other files"
+        )
+        with AvroFile[ManifestEntry](after.io.new_input(manifest.manifest_path)) as avro:
+            header = avro.header.meta["content"]
+        for entry in entries:
+            if entry.data_file == kept and entry.status != ManifestEntryStatus.DELETED:
+                survivors.append((manifest.content, header, entry))
+            if entry.data_file == gone and entry.status == ManifestEntryStatus.DELETED:
+                removals.append((manifest.content, header, entry.snapshot_id))
+
+    assert len(survivors) == 1, "the delete that still applies is not referenced exactly once"
+    content, header, entry = survivors[0]
+    assert (content, header) == (ManifestContent.DELETES, "deletes")
+    assert entry.status == ManifestEntryStatus.EXISTING
+    assert (entry.sequence_number, entry.file_sequence_number, entry.snapshot_id) == (
+        before.sequence_number,
+        before.file_sequence_number,
+        before.snapshot_id,
+    )
+    assert removals == [(ManifestContent.DELETES, "deletes", snapshot.snapshot_id)]
+    assert delete_files(after) == [kept]
+    assert live_ids(after) == rows_before
+    assert snapshot.summary["removed-delete-files"] == "1"
+
+
+@pytest.mark.parametrize("path", REMOVAL_WRITERS)
+def test_the_declaration_matches_what_removal_does_to_a_partially_dangling_manifest(
+    session, partitioned, monkeypatch, path
+):
+    """#310: the declaration is checked against the operation, not its own text.
+
+    Run the removal on a real partially dangling manifest and look. FULL
+    promises the dangling file goes and the live one stays; anything less must
+    be declared as less. Run on each path, with the probes forced as the
+    declaration then sees them, because which code splits differs by path
+    while the declaration does not.
+    """
+    from zamboni import deletes
+    from zamboni.maintainers import Support
+    from zamboni.maintainers.local import dangling_delete_support
+
+    _force_removal_path(monkeypatch, path)
+    tbl, kept, _ = _partially_dangling(session, partitioned)
     rows_before = live_ids(tbl)
 
     DanglingDeleteCleaner(dry_run=False).run(tbl)
     after = session.table("db.partitioned")
-    left = delete_files(after)
-    split = len(left) == 1 and left[0].partition[0] == "a"
+    split = delete_files(after) == [kept]
 
-    support = dangling_delete_support(replace(detect(), delete_manifests_writable=writable))
+    support = dangling_delete_support(deletes.detect())
     assert (support.support is Support.FULL) == split, (
         f"declared {support.support.name}, but the removal "
         f"{'split' if split else 'did not split'} the manifest"
     )
-    if not split:
-        assert len(left) == 2, "a delete file went without the manifest being split"
     assert live_ids(after) == rows_before
 
 
-def test_the_producer_refuses_to_rewrite_a_delete_manifest(session, partitioned):
-    """The guard behind the planning contract, exercised directly.
+def test_a_lost_survivor_is_caught_after_the_commit(session, partitioned, monkeypatch):
+    """Dropping the delete that still applies brings its rows back, so it is checked.
 
-    Planning only ever hands whole manifests to the producer, so this path
-    should be unreachable -- which is precisely why it is asserted rather than
-    trusted. Two partitions give one delete manifest holding two entries;
-    removing one of them is the partial rewrite that would corrupt it.
+    A rewrite that loses the survivor -- here, one that drops every partly
+    emptied manifest -- commits a table whose removed file is gone, which is
+    all the check of removed files can see. The check of what remains is what
+    catches it.
     """
-    from pyiceberg.table.snapshots import Operation
+    from zamboni import deletes
 
-    from zamboni.deletes import _RemoveDeleteFiles
-    from zamboni.testing import write_position_deletes
+    tbl, kept, _ = _partially_dangling(session, partitioned)
 
-    by_partition: dict = {}
-    for task in partitioned.scan().plan_files():
-        by_partition.setdefault(str(task.file.partition), task.file.file_path)
-    assert len(by_partition) == 2, "the fixture no longer has two partitions"
+    def drops_partial_manifests(self):
+        snapshot = self._transaction.table_metadata.snapshot_by_name(name=self._target_branch)
+        return [
+            m
+            for m in snapshot.manifests(io=self._io)
+            if not any(
+                e.data_file in self._deleted_data_files
+                for e in m.fetch_manifest_entry(io=self._io, discard_deleted=True)
+            )
+        ]
 
-    assert write_position_deletes(partitioned, {p: [0] for p in by_partition.values()}) == 2
-    tbl = session.table("db.partitioned")
+    monkeypatch.setattr(deletes._RemoveDeleteFiles, "_existing_manifests", drops_partial_manifests)
 
-    manifests = [
-        m
-        for m in tbl.current_snapshot().manifests(io=tbl.io)
-        if m.content == ManifestContent.DELETES
-    ]
-    assert len(manifests) == 1, "expected both delete files in one delete manifest"
-    entries = manifests[0].fetch_manifest_entry(io=tbl.io, discard_deleted=True)
-    assert len(entries) == 2
-
-    with pytest.raises(DanglingDeleteError, match="partially-emptied"), tbl.transaction() as txn:
-        producer = _RemoveDeleteFiles(
-            operation=Operation.REPLACE, transaction=txn, io=tbl.io, branch="main"
-        )
-        # One of two entries removed: exactly the case upstream would rewrite
-        # through write_manifest and label a data manifest.
-        producer._deleted_data_files = {entries[0].data_file}
-        producer._existing_manifests()
+    with pytest.raises(DanglingDeleteError, match="the rows they delete are back"):
+        DanglingDeleteCleaner(dry_run=False).run(tbl)
+    assert kept.file_path not in deletes._live_delete_paths(session.table("db.partitioned"))
 
 
 def test_simulated_deletes_are_committed_as_a_delete_not_an_append(partitioned):

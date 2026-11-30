@@ -1101,9 +1101,9 @@ encodable`, Zamboni supplies the
 behaviour itself, and each of those fallbacks stands down on a library that already has
 it. `equality deletes readable` is no on
 both, which is why equality-delete tables stay blocked for local compaction. `delete
-manifests writable` changes only the reason `remove-dangling-deletes` gives for dropping
-whole delete manifests, and which writer labels a delete manifest: it drops whole ones on
-both builds, because splitting one is #9, not yet written.
+manifests writable` decides only which writer labels a delete manifest: where it is no,
+Zamboni's own does, so `remove-dangling-deletes` splits a partially dangling manifest on
+both builds (#9).
 
 The probes also gate safety. `manifest_pruning_is_safe` requires the delete-predicate
 derivation whenever predicate pruning is on; a build with pruning and no derivation would
@@ -1201,11 +1201,15 @@ implementation of the rule. Equality deletes follow the spec's rules in `deletes
 because that index treats them as position deletes and misses that one written under an
 unpartitioned spec applies across every spec (#306).
 
-Removal is limited to **whole delete manifests**. Stock PyIceberg cannot write a delete
-manifest (`ManifestWriterV2` hardcodes `content()` to `DATA`); the maintenance fork can, but
-Zamboni does not split one yet (#9). A partially dangling manifest is reported and left
-alone; PyIceberg's own rewrite would label position deletes as data. On the demo's merge-on-read run this clears all 32 dangling deletes and takes the
-table from 57 manifests to 3.
+A delete manifest holding both dangling deletes and deletes that still apply is **split**
+(#9): the dangling ones go, and the rest are rewritten into a new delete manifest with
+their sequence numbers and adding snapshot unchanged, since a delete applies by sequence
+number. Stock PyIceberg cannot write a delete manifest (`ManifestWriterV2` hardcodes
+`content()` to `DATA`) and rewrites a partly emptied one as data, so there Zamboni writes it
+itself; on the maintenance fork the library does both, and Zamboni's code stands down. After
+the commit the removal checks that every delete it meant to keep is still live. On the
+demo's merge-on-read run this clears all 32 dangling deletes and takes the table from 57
+manifests to 3.
 
 Both reclaim verbs read one referenced-file set (`reachable.py`) covering all six places Iceberg
 metadata points at files -- data and delete files, manifests, manifest lists, metadata
@@ -1258,6 +1262,6 @@ verbatim, `first_row_id` included.
 
 ## Not in scope
 
-Rewriting a *partially* dangling delete manifest (#9), and splitting a single partition
-across manifests. Stock PyIceberg has no delete-manifest writer; the maintenance fork has
-one, but neither is written in Zamboni yet, so neither lifts on its own.
+Splitting a single partition across manifests: a deliberate choice, not an upstream
+limitation (`docs/plan.md`, "Not in scope"). Rewriting a partially dangling delete manifest,
+which was listed here, is done (#9).

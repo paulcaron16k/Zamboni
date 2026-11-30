@@ -358,27 +358,18 @@ def dangling_delete_support(probes) -> OperationSupport:
     Declared once for every engine that runs it: the local one, and Spark,
     which runs it after its own compaction (#305).
 
-    PARTIAL on every usable build: a delete file goes only with its whole
-    manifest, because nothing here splits a partially dangling one (#9).
-    ``find_dangling`` reports such files as ``stuck``, and
-    ``_RemoveDeleteFiles._existing_manifests`` refuses a partial rewrite.
-    The probe chooses only which reason the limitation gives:
+    FULL on every usable build since #9: a partially dangling delete manifest
+    is split, its dangling files removed and the rest rewritten into a delete
+    manifest. Every build can write one. Where ``delete_manifests_writable``
+    holds (the maintenance fork) through the library's writer, elsewhere
+    through ``deletes._DeleteManifestWriter``; and the rewrite itself is the
+    library's where ``rewrites_keep_manifest_content`` holds, Zamboni's
+    otherwise. So no probe narrows the declaration, only which code keeps it.
 
-    - Where ``delete_manifests_writable`` is false (stock 0.12.0),
-      ``ManifestWriterV2.content()`` returns DATA unconditionally, so no
-      delete manifest can be written at all.
-    - Where it is true (the maintenance fork, #240), one can be written, but
-      Zamboni does not split one yet. PyIceberg's own path for a partly
-      emptied manifest, ``_OverwriteFiles._existing_manifests``, rewrote it
-      as a data manifest on fork tags before ``maintenance/2026-11-29``; from
-      then it keeps the content (#315, ``rewrites_keep_manifest_content``),
-      which #9 can build on.
-
-    Before #310 this declared FULL on a writable build, claiming a rewrite
-    nothing performed. FULL waits for #9's code that splits a manifest,
-    which will need the probe to be true.
+    It was PARTIAL from #310 until #9, and FULL before #310 on a writable build
+    while nothing split a manifest.
     ``test_the_declaration_matches_what_removal_does_to_a_partially_dangling_manifest``
-    checks this declaration against what the removal does.
+    checks this declaration against what the removal does, on each path.
     """
     if reason := probes.unsupported_reason():
         # Commits through `_RemoveDeleteFiles`, a `_ReplaceFiles` subclass,
@@ -389,27 +380,17 @@ def dangling_delete_support(probes) -> OperationSupport:
             can_preview=False,
             limitations=(f"this PyIceberg build cannot be used: {reason}",),
         )
-    if probes.delete_manifests_writable:
-        why = (
-            f"PyIceberg {probes.version} can write a delete manifest, but Zamboni "
-            "does not split one yet (#9)"
-        )
-    else:
-        why = (
-            "ManifestWriterV2.content() returns DATA unconditionally in PyIceberg "
-            f"{probes.version}, so it cannot write a delete manifest (#9)"
-        )
     return OperationSupport(
         Operation.REMOVE_DANGLING_DELETES,
-        Support.PARTIAL,
+        Support.FULL,
         can_preview=True,
-        limitations=(
+        invariants=(
+            *PREVIEWS_EVERYTHING,
             (
-                "drops whole delete manifests only; a partially dangling manifest is "
-                f"left alone: {why}"
+                "splits a partially dangling delete manifest, keeping the delete files "
+                "that still apply and their sequence numbers"
             ),
         ),
-        invariants=PREVIEWS_EVERYTHING,
     )
 
 

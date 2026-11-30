@@ -373,13 +373,13 @@ of every spec, and only to those with a lower sequence number (#306).
 Metadata only. The delete files stay on disk, still referenced by older snapshots, exactly
 as compaction's superseded data files do; expiry and orphan removal free the bytes.
 
-> **Limited to whole manifests.** A delete manifest is dropped whole or left alone, never
-> rewritten — PyIceberg's rewrite of a partly emptied manifest labels it `content: data`, and
-> a reader would then treat position deletes as rows. On stock PyIceberg 0.12
-> `ManifestWriterV2.content()` returns `DATA` unconditionally, so no delete manifest can be
-> written at all; the maintenance fork can write one, but Zamboni does not split a manifest
-> yet (#9). A dangling delete sharing a manifest with one that still applies is reported as
-> retained, with the reason. `zamboni engines` declares this limitation on every build.
+> **A partially dangling manifest is split** (#9). A dangling delete sharing a manifest with
+> one that still applies is removed, and the one that applies is rewritten into a new delete
+> manifest with its sequence numbers unchanged. Stock PyIceberg 0.12 cannot write a delete
+> manifest (`ManifestWriterV2.content()` returns `DATA` unconditionally) and rewrites a partly
+> emptied one as data, which a reader would take for rows, so there Zamboni writes it itself;
+> the maintenance fork does it in the library. Until #9 such a manifest was left whole, so a
+> nightly run now reclaims delete files it used to keep.
 
 ---
 

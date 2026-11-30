@@ -78,6 +78,7 @@ PROMISED = {
         "removable_bytes",
         "stuck",
         "manifests_dropped",
+        "manifests_rewritten",
         "files_removed",
         "bytes_removed",
         "snapshot_id",

@@ -60,7 +60,7 @@ decided by one row of this table.
 | Partition evolution (day → month for old data) | **yes** | no | no |
 | Snapshot expiry | yes | yes³ | yes³ |
 | Orphan-file removal | yes⁴ | yes⁵ | yes⁵ ⁶ |
-| Dangling-delete removal | partial⁷ | **no**⁸ | partial¹³ |
+| Dangling-delete removal | yes⁷ | **no**⁸ | yes¹³ |
 | Compact a table carrying equality deletes | **no**¹¹ | yes | yes¹² |
 | Manifest rewriting | yes | yes⁹ | yes |
 | Metadata retention properties | yes | yes¹⁰ | yes |
@@ -74,8 +74,8 @@ is no output-size control. ³ No `max_ref_age_days`, so the spec's retention ste
 2 is unavailable. ⁴ Needs a bucket listing, which a remote-signing warehouse
 refuses. ⁵ Minimum retention floors apply: Trino's is configurable and defaults
 to 7 days, Spark's 24 hours is hard-coded. ⁶ Lists through Hadoop S3A, so it
-needs its own credentials — see [Mode 4](#mode-4-spark-from-cron). ⁷ Drops whole
-delete manifests only. ⁸ No procedure and no side effect achieves it; run this
+needs its own credentials — see [Mode 4](#mode-4-spark-from-cron). ⁷ Splits a partially
+dangling delete manifest (#9); until then it dropped whole delete manifests only. ⁸ No procedure and no side effect achieves it; run this
 one elsewhere. ⁹ No size control. ¹⁰ Translated to Trino's own property names.
 ¹¹ PyIceberg cannot read them, so the table is refused (exit 3) rather than
 compacted into one that resurrects deleted rows; the refusal lifts on its own
@@ -89,8 +89,7 @@ Measured on the dev stack (`test_trino_compaction_applies_equality_deletes`,
 `test_spark_compaction_applies_equality_deletes`,
 `test_spark_maintenance_clears_equality_deletes`). ¹³ Compaction drops
 dangling deletes per file as it rewrites; the operation itself is Zamboni's
-own removal through PyIceberg, run after it, with the local engine's
-limitation⁷ (#305).
+own removal through PyIceberg, run after it, as on the local engine⁷ (#305).
 
 `zamboni engines` prints this from the code, with the reason attached to every
 limitation. **When this table and that command disagree, the command is right** —

@@ -327,7 +327,7 @@ is shaped the way it is:
 |---|---|---|---|
 | Z-order | yes | **no** | yes |
 | Partition evolution | **yes** | no | no |
-| Dangling-delete removal | partial (whole manifests) | **no** | yes (per file) |
+| Dangling-delete removal | yes (splits a partially dangling manifest, #9) | **no** | yes (per file) |
 | Output file size control | yes | **no** | yes |
 | Preview without committing | **every operation** | none | `remove-orphans` only |
 
@@ -658,9 +658,10 @@ changes who authenticates, not what may be deleted.
 - **`max-ref-age-ms` is applied**, dropping the ref so its snapshots can expire, but only
   when configured — the default is "not set", because removing a named tag or branch destroys
   metadata someone chose to create. `main` is exempt.
-- **Delete manifests cannot be written** — `ManifestWriterV2.content()` returns
-  `ManifestContent.DATA` unconditionally. Dangling-delete removal is therefore limited to
-  dropping whole delete manifests, and manifest rewriting leaves delete manifests alone.
+- **Delete manifests cannot be written** by stock PyIceberg — `ManifestWriterV2.content()`
+  returns `ManifestContent.DATA` unconditionally. Dangling-delete removal writes them with
+  its own writer there, so it splits a partially dangling delete manifest on every build
+  (#9); manifest rewriting still leaves delete manifests alone.
 - **Format version 3** is blocked for compaction, because row lineage cannot survive a
   scan-and-rewrite. Metadata-only operations are unaffected.
 - **V3 deletion vectors** can be read but not written — PyIceberg ships a Puffin reader and
