@@ -958,7 +958,7 @@ covers strictly more.
 | Copy-on-write | supported |
 | Position deletes | supported and tested — materialised on read, new files get a higher sequence number so the old deletes no longer apply |
 | Deletion vectors (V3) | supported via the same position-delete path |
-| Equality deletes | **blocked** while `equality_deletes_readable` is false — `DataScan._plan_files_local` raises `ValueError("PyIceberg does not yet support equality deletes")`. The blocker lifts automatically when a build supports them. |
+| Equality deletes | applied on read and by compaction where `equality deletes readable` holds — the maintenance fork from `maintenance/2026-11-30.2` (#11). Stock PyIceberg raises `ValueError("PyIceberg does not yet support equality deletes")` in scan planning, so there the table is **blocked**. |
 
 A merge-on-read table's manifest `record_count` is the file's *physical* row count and so
 overstates the live count by exactly the deleted rows. The row-preservation check therefore
@@ -1082,7 +1082,7 @@ maintenance fork this repository pins and on stock PyIceberg 0.12.0 from PyPI, w
 | `derives delete predicate` | an overwrite on a transformed partition kept the right rows (performed, not inspected) | yes | yes |
 | `added files honour their spec` | an added data file is written under its own partition spec, which partition evolution needs | yes | no |
 | `rewrite ignores unrelated append` | a rewrite commits over a concurrent append to a partition it never touched | yes | no |
-| `equality deletes readable` | scan planning can apply equality deletes | no | no |
+| `equality deletes readable` | a scan applies an equality delete: removes its rows, null matching null, and leaves rows written after it | yes | no |
 | `delete manifests writable` | a manifest written as a delete manifest reads back labelled as one | yes | no |
 | `rewrites keep manifest content` | an overwrite writes a rewritten delete manifest, and a delete file's removal, as delete manifests | yes | no |
 | `rewrite sees concurrent deletes` | a rewrite is refused when a delete for one of its files landed while it ran, whatever followed | yes | no |
@@ -1100,8 +1100,8 @@ stock answers no on `added files honour their spec`, `rewrite ignores unrelated 
 `rewrites keep manifest content`, `rewrite sees concurrent deletes`, both S3 signing rows
 and `library string bounds encodable`, Zamboni supplies the
 behaviour itself, and each of those fallbacks stands down on a library that already has
-it. `equality deletes readable` is no on
-both, which is why equality-delete tables stay blocked for local compaction. `delete
+it. `equality deletes readable` is no on stock, which is why equality-delete tables
+stay blocked for local compaction there. `delete
 manifests writable` decides only which writer labels a delete manifest: where it is no,
 Zamboni's own does, so `remove-dangling-deletes` splits a partially dangling manifest on
 both builds (#9).

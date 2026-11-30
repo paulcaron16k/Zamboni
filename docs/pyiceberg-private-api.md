@@ -47,8 +47,9 @@ wrong.
 
 ### 2.1 Imported symbols
 
-Five symbols, at eight import statements (line numbers re-derived 2026-11-30 for #318, which
-added no private import -- `ancestors_between_ids` and `ValidationException` are public -- ; 2026-11-29 for #315, which added
+Five symbols, at eight import statements (line numbers re-derived 2026-11-30 for #318 and
+again for #11, neither of which
+added a private import -- `ancestors_between_ids` and `ValidationException` are public -- ; 2026-11-29 for #315, which added
 the second `_OverwriteFiles` import in `capabilities.py`; 2026-10-28 for #240, which
 dropped `_FastAppendFiles`, line numbers again for #245, and first 2026-10-27 by walking every
 `ImportFrom` of a `pyiceberg` module in `src/` with `ast` and keeping the names
@@ -57,9 +58,9 @@ parenthesised, one-name-per-line imports).
 
 | Symbol | Imported by | What public API cannot do |
 |---|---|---|
-| `_OverwriteFiles` | `committer.py:34`, `capabilities.py:431`, `capabilities.py:1321`, `testing.py:55` | Base for `_ReplaceFiles`, and for `testing._CommitDeleteFiles`, which registers **position delete files** -- PyIceberg 0.12.0 cannot commit them into a delete manifest. `capabilities.py:1321` subclasses it inside the `rewrites_keep_manifest_content` probe, lifting only `_deleted_entries`' data-file filter (#315). Nothing public emits a `replace` snapshot |
-| `_SnapshotProducer` | `capabilities.py:431` **only** | Probed for the `operation` constructor argument. `evolution.py` names it in prose and does not import it |
-| `_dataframe_to_data_files` | `backends/duckdb_arrow.py:30`, `capabilities.py:689`, `capabilities.py:1432` | Computes the partition key **from the data**, so `bucket` works. `add_files` infers it from statistics |
+| `_OverwriteFiles` | `committer.py:34`, `capabilities.py:441`, `capabilities.py:1394`, `testing.py:55` | Base for `_ReplaceFiles`, and for `testing._CommitDeleteFiles`, which registers **position delete files** -- PyIceberg 0.12.0 cannot commit them into a delete manifest. `capabilities.py:1394` subclasses it inside the `rewrites_keep_manifest_content` probe, lifting only `_deleted_entries`' data-file filter (#315). Nothing public emits a `replace` snapshot |
+| `_SnapshotProducer` | `capabilities.py:441` **only** | Probed for the `operation` constructor argument. `evolution.py` names it in prose and does not import it |
+| `_dataframe_to_data_files` | `backends/duckdb_arrow.py:30`, `capabilities.py:701`, `capabilities.py:1505` | Computes the partition key **from the data**, so `bucket` works. `add_files` infers it from statistics |
 | `_validate_data_files_exist`, `_validate_no_new_deletes_for_data_files` | `committer.py:150` (`pyiceberg.table.update.validate`) | The two validators a rewrite needs, called by `_ReplaceFiles._validate_as_the_fork_does`, the fallback on a build whose own method also refuses unrelated appends (#239). Upstream's, so the rule they enforce is not re-implemented -- except the second's comparison, which misses deletes on stock and before fork `maintenance/2026-11-30`, and is re-implemented beside it where `rewrite_sees_concurrent_deletes` is false (#318, §2.3) |
 
 `PyArrowFileIO._initialize_fs` is **not** in this table: it is never imported, only
@@ -203,15 +204,17 @@ everything else here.
 | `pyiceberg.io.pyarrow.truncate_upper_bound_text_string` replaced; `pyiceberg.utils.truncate.truncate_upper_bound_text_string` called by the probe | `truncate.py`; `capabilities._string_upper_bounds_encodable` | 0.12 rounds a truncated string upper bound up by incrementing its last code point, and from U+D7FF that is U+D800, a lone surrogate the bound's UTF-8 serialization then refuses: the write fails, and a compaction of a file group whose string maximum ends its truncated prefix in U+D7FF can never commit (#303). `StatsAggregator` is built inside `data_file_statistics_from_parquet_metadata`, so a subclass is never used; the name `StatsAggregator.max_as_bytes` looks up on each call is the only seam. The replacement steps over the surrogate block to U+E000, as the fork does. Guarded: `install()` stands down where the function that name holds (the library's own, once the mirror holds it) already returns an encodable bound for a prefix ending in U+D7FF, and otherwise refuses with `UnsupportedPyIceberg` unless the name holds the stock function or ours. It asks live, not through `detect()`: what the name holds is a fact about the process, while the probe cache is keyed on the build. The capability `string_upper_bounds_encodable` asks the library's definition, for `doctor`. Installed by `CatalogSession.__post_init__` beside the signer. target-iceberg carries the same (ELT-1472). **Deletes entirely**, probe included, when a release carries the fork's fix |
 
 **And the most fragile reach in the repository, which has no row above because it
-is not attribute access at all:** four probes depend on upstream's *source text* or
-messages.
+is not attribute access at all:** three probes depend on upstream's *source text* or
+messages. A fourth, the grep for "does not yet support equality deletes" in
+`pyiceberg.table`, was retired by #11: it could not tell a build that applies
+equality deletes from one that plans them and skips them on read, and the
+fork still carries the message on its REST planning path.
 
 | Reach | In | Breaks when |
 |---|---|---|
 | `"manifest_evaluator" in getsource(_OverwriteFiles._existing_manifests)` | `capabilities.py` | that method's body is refactored — and the needle matches a **local variable name** (`manifest_evaluators`), so a rename that changes no behaviour breaks it. Since ZMBNI-38 this can only *withdraw* pruning safety, never grant it: the behavioural probe runs regardless and decides |
-| `"does not yet support equality deletes" in getsource(pyiceberg.table)` | `capabilities.py:1180-1184` | an **error message** is reworded |
-| `inspect.signature(_dataframe_to_data_files).parameters["df"].annotation` | `capabilities.py:1434` | a type annotation changes — **which it did**, see §3 |
-| `"found new delete for replace data file" in str(exc)` | `capabilities.py:952` | `_validate_no_new_deletes_for_data_files`' **error message** is reworded. The probe then answers false and Zamboni's own check runs beside a library that no longer needs it, which only over-refuses (#318). It is matched because stock also refuses the probe's rewrite over its append (#239), with another message |
+| `inspect.signature(_dataframe_to_data_files).parameters["df"].annotation` | `capabilities.py:1507` | a type annotation changes — **which it did**, see §3 |
+| `"found new delete for replace data file" in str(exc)` | `capabilities.py:964` | `_validate_no_new_deletes_for_data_files`' **error message** is reworded. The probe then answers false and Zamboni's own check runs beside a library that no longer needs it, which only over-refuses (#318). It is matched because stock also refuses the probe's rewrite over its append (#239), with another message |
 
 Each fails *silently*, to its own safe direction, so the cost is a capability
 believed absent forever rather than a crash. That is the whole subject of
@@ -238,7 +241,7 @@ unchanged.** The exception matters more than the rule:
 0.12.0   _dataframe_to_data_files(df: pa.Table | pa.RecordBatchReader, ...)
 ```
 
-That is §2.1's fourth row, and `capabilities.py:963-971` exists *only* to read
+That is §2.1's fourth row, and `capabilities.py:1503-1513` exists *only* to read
 that annotation — so the one signature that moved is the one a probe watches, and
 §4.6 bills for its consequence (the two tests that skip by build). An earlier
 revision of this document claimed nothing changed, which was both false and
@@ -272,7 +275,7 @@ rather than by reading release notes:
 | Named change | 0.11.1 | 0.12.0 | Our exposure |
 |---|---|---|---|
 | `_scan_plan_helper` renamed to `_plan_manifest_entries` | both absent | `_scan_plan_helper` absent; **`_plan_manifest_entries` present** as a `DataScan` method | **None**, but the evidence took two attempts. The first probe asked `hasattr(pyiceberg.table, name)`, which sees module-level attributes and not methods, so it reported both absent on both builds. It is `DataScan._plan_manifest_entries` (`pyiceberg/table/__init__.py:2412`, referenced at `inspect.py:407`). The conclusion holds — we call neither; reads go through `ArrowScan` over a hand-filtered task list — but a structural probe got the structure wrong, in the document about structural probes getting things wrong |
-| `BaseScan` / `ManifestGroupPlanner` extracted | absent | **present** | **Mitigated before the fact.** This extraction turned `DataScan._plan_files_local` into a five-line delegation, which is precisely why `_guard_anywhere_in_scan_planning` searches the whole `pyiceberg.table` module instead of one function. The first version of that probe inspected the function, found no guard, and reported equality deletes as *readable* while the refusal was alive one call deeper |
+| `BaseScan` / `ManifestGroupPlanner` extracted | absent | **present** | **Mitigated before the fact.** This extraction turned `DataScan._plan_files_local` into a five-line delegation, which is precisely why `_guard_anywhere_in_scan_planning` (retired by #11 for a behavioural probe) searches the whole `pyiceberg.table` module instead of one function. The first version of that probe inspected the function, found no guard, and reported equality deletes as *readable* while the refusal was alive one call deeper |
 | `ManifestEntry.snapshot_id`'s setter fixed for writing to the wrong index | — | — | **Verified behaviourally, and it holds.** `manifests.py` re-writes entries as `EXISTING` and passes `snapshot_id=entry.snapshot_id` to preserve the original, so a setter that wrote to the wrong index would corrupt exactly this. `test_rewrite_reduces_manifests_without_touching_data` compares every entry's `(snapshot_id, sequence_number, file_sequence_number, record_count)` before and after a rewrite, and passes on both lines |
 
 The third is the one worth dwelling on, because it is the shape this whole
@@ -535,8 +538,10 @@ the first is the extension point working, the second is ours to delete.
 
 1. Read the comment above the probe or override before editing it. Several
    explain a specific bug that a "cleanup" reintroduces —
-   `_guard_anywhere_in_scan_planning` searches a whole module on purpose, and
-   `_guard_anywhere_in_scan_planning` searches a whole module on purpose.
+   `_rewrite_sees_concurrent_deletes` matches the validator's own message on
+   purpose (stock refuses the same rewrite for another reason), and
+   `_equality_deletes_readable` reads a table back rather than grepping for the
+   planner's refusal, which is what it did until #11.
 2. Exercise both lines. `uv pip install -e ../iceberg-python` then
    `.venv/bin/python -m pytest` — via the venv interpreter, because `uv run`
    re-syncs from `uv.lock` and undoes the install you just made.
