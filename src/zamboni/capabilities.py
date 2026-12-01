@@ -68,6 +68,16 @@ it costs nothing. A wrong True stands Zamboni's removal-entry writing down on a
 build that records a delete file's removal in a data manifest; a wrong False
 writes those entries in Zamboni, which is correct on every build.
 
+``rewrite_sees_concurrent_deletes`` (#318) commits five times to a SQLite
+catalog, one of them a retry after PyIceberg's ~100 ms backoff. Measured
+2026-11-30, Python 3.13, three processes each, calling it directly twice: on
+stock 0.12.0, 2226-2414 ms first (imports included), then 390-834 ms; on the
+fork at ``maintenance/2026-11-30``, 2941-3393 ms first, then 586-623 ms. The
+most expensive probe here, and paid once per install. A wrong True stands the
+check down on a build that commits a rewrite over a delete and brings its rows
+back; a wrong False runs the check beside a library that already refuses,
+which costs a manifest walk and can only over-refuse.
+
 ``detect()`` is **330 ms** cold, and since ZMBNI-88 that is paid once per
 install rather than once per process, so the cost argument that once justified
 leaving a probe structural has largely expired.
@@ -225,6 +235,17 @@ class PyIcebergCapabilities:
     #: :class:`zamboni.deletes._RemoveDeleteFiles`' own manifest writing (#315).
     rewrites_keep_manifest_content: bool
 
+    #: A file rewrite is refused when a delete that applies to one of its files
+    #: landed while it ran -- whichever kind of delete, and however many other
+    #: commits followed it. Established by committing a global equality delete
+    #: and then an unrelated append against a rewrite in flight, through
+    #: PyIceberg's own overwrite producer. False on stock 0.12.0 and on fork
+    #: tags before ``maintenance/2026-11-30``, whose validator compares new
+    #: deletes with the head's sequence number and files an equality delete as
+    #: a position delete; True on the fork from then. False runs
+    #: ``_ReplaceFiles``' own check (#318).
+    rewrite_sees_concurrent_deletes: bool
+
     #: Every S3 filesystem PyIceberg builds is signed by its own request signer,
     #: and keeps it when s3fs recreates the client. Established by building two
     #: with different sign endpoints and presigning a request through each, not
@@ -331,6 +352,7 @@ PROBE_LABELS: tuple[tuple[str, str], ...] = (
     ("equality deletes readable", "equality_deletes_readable"),
     ("delete manifests writable", "delete_manifests_writable"),
     ("rewrites keep manifest content", "rewrites_keep_manifest_content"),
+    ("rewrite sees concurrent deletes", "rewrite_sees_concurrent_deletes"),
     ("S3 signer registered once", "s3_signer_registered_once"),
     ("S3 signing overlaps", "s3_signing_overlaps"),
     ("library string bounds encodable", "string_upper_bounds_encodable"),
@@ -428,6 +450,7 @@ def _probe() -> Probed:
     # Only a build that can write a delete manifest can keep that label on one
     # it rewrites, so the table-level probe runs only where the writer probe held.
     keeps_content = _rewrites_keep_manifest_content() if delete_manifests is True else False
+    sees_deletes = _rewrite_sees_concurrent_deletes()
     signs_once = _s3_signer_registered_once()
     signing_overlaps = _s3_signing_overlaps()
 
@@ -438,6 +461,7 @@ def _probe() -> Probed:
             ("concurrent-append probe", unrelated_append),
             ("delete-manifest probe", delete_manifests),
             ("manifest-content probe", keeps_content),
+            ("concurrent-delete probe", sees_deletes),
             ("S3 signer probe", signs_once),
             ("S3 signing-overlap probe", signing_overlaps),
         )
@@ -478,6 +502,11 @@ def _probe() -> Probed:
         # not keep the label would record a delete file's removal in a data
         # manifest (#315).
         rewrites_keep_manifest_content=keeps_content is True,
+        # Unknown -> assume NOT, so `_ReplaceFiles` runs its own check as well
+        # as the library's. That check can only refuse more (exit 3, nothing
+        # written); standing it down on a build nobody observed would let a
+        # rewrite commit over a delete and bring its rows back (#318).
+        rewrite_sees_concurrent_deletes=sees_deletes is True,
         # Unknown -> assume NOT, so the mirror installs. On a library that does
         # sign once it is redundant but correct; standing down on one that does
         # not would bring back unsigned requests and the last table loaded
@@ -816,6 +845,126 @@ def _rewrite_ignores_unrelated_append() -> bool | CouldNotRun:
             return committed.scan().to_arrow().num_rows == 2
     except Exception as exc:  # pragma: no cover - any failure means "could not establish"
         logger.debug("concurrent-append behavioural probe did not complete", exc_info=True)
+        return CouldNotRun.from_exception(exc)
+
+
+def _rewrite_sees_concurrent_deletes() -> bool | CouldNotRun:
+    """Is a rewrite refused when a delete that applies to its file landed meanwhile?
+
+    Behavioural, because the answer selects an implementation: False runs
+    ``_ReplaceFiles._refuse_deletes_added_meanwhile`` (#318). Every build
+    shares the names involved -- ``_validate_no_new_deletes_for_data_files``
+    and ``DeleteFileIndex`` -- and differs inside them, in two independent
+    ways, each of which lets a rewrite commit at a sequence number above the
+    delete's, where the delete no longer applies and its rows come back:
+
+    * the validator compares new deletes with the *head's* sequence number,
+      not that of the snapshot the rewrite began from, so a delete followed by
+      any other commit is missed;
+    * the index files an equality delete as a position delete under its own
+      spec, so a global one -- written under an unpartitioned spec -- is never
+      matched against data files of another.
+
+    One scenario needs both fixed: a partitioned table drops its partitioning;
+    a handle plans a rewrite of the file written under the old spec; meanwhile
+    a global equality delete is committed, then an unrelated append. The
+    rewrite goes through ``update_snapshot().overwrite()`` -- PyIceberg's
+    producer, so what is measured is the library, never our check -- and the
+    answer is True only if it is refused with the validator's own message,
+    "found new delete for replace data file". Stock 0.12.0 also refuses the
+    rewrite over the append (#239) with a different message, which is why the
+    message is matched; a build that reworded it would answer False and run
+    the check it does not need, which is the safe direction.
+
+    The equality delete is an entry only, never read, so no Parquet is
+    written; it is committed in a delete manifest through
+    :class:`zamboni.testing._CommitDeleteFiles`, so a build that cannot write
+    one still files it where the validator looks.
+
+    Returns :class:`CouldNotRun` when the probe could not run; the caller then
+    runs Zamboni's own check as well, which can only over-refuse.
+    """
+    try:
+        import tempfile
+
+        import pyarrow as pa
+        from pyiceberg.catalog.sql import SqlCatalog
+        from pyiceberg.exceptions import ValidationException
+        from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
+        from pyiceberg.partitioning import PartitionField, PartitionSpec
+        from pyiceberg.schema import Schema
+        from pyiceberg.table.snapshots import Operation
+        from pyiceberg.transforms import IdentityTransform
+        from pyiceberg.typedef import Record
+        from pyiceberg.types import IntegerType, NestedField, StringType
+
+        from .testing import _CommitDeleteFiles
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        return CouldNotRun.from_exception(exc)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zamboni-probe-") as root:
+            catalog = SqlCatalog(
+                "zamboni_probe", uri=f"sqlite:///{root}/c.db", warehouse=f"file://{root}"
+            )
+            catalog.create_namespace("probe")
+            schema = Schema(
+                NestedField(1, "k", IntegerType(), required=False),
+                NestedField(2, "c", StringType(), required=False),
+            )
+            tbl = catalog.create_table(
+                "probe.t",
+                schema=schema,
+                partition_spec=PartitionSpec(
+                    PartitionField(
+                        source_id=2, field_id=1000, transform=IdentityTransform(), name="c"
+                    )
+                ),
+                properties={"format-version": "2"},
+            )
+            arrow = pa.schema([pa.field("k", pa.int32()), pa.field("c", pa.string())])
+            tbl.append(pa.table({"k": [1], "c": ["b"]}, schema=arrow))
+            with tbl.update_spec() as update:
+                update.remove_field("c")
+
+            planned = catalog.load_table("probe.t")
+            (doomed,) = [task.file for task in planned.scan().plan_files()]
+
+            # Lands while the rewrite runs: a global equality delete on k...
+            other = catalog.load_table("probe.t")
+            delete = DataFile.from_args(
+                content=DataFileContent.EQUALITY_DELETES,
+                file_path=f"file://{root}/eq.parquet",
+                file_format=FileFormat.PARQUET,
+                partition=Record(),
+                record_count=1,
+                file_size_in_bytes=1,
+                equality_ids=[1],
+            )
+            delete.spec_id = other.spec().spec_id
+            with (
+                other.transaction() as tx,
+                _CommitDeleteFiles(operation=Operation.DELETE, transaction=tx, io=other.io) as add,
+            ):
+                add.append_data_file(delete)
+            # ...and then any other commit, so the delete is not the head.
+            catalog.load_table("probe.t").append(pa.table({"k": [2], "c": ["a"]}, schema=arrow))
+
+            retry_log = logging.getLogger("pyiceberg.table")
+            level = retry_log.level
+            retry_log.setLevel(logging.ERROR)
+            try:
+                with planned.transaction() as tx, tx.update_snapshot().overwrite() as rewrite:
+                    rewrite.delete_data_file(doomed)
+                    rewrite.append_data_file(doomed)
+            except ValidationException as exc:
+                logger.debug("concurrent-delete probe: the rewrite was refused", exc_info=True)
+                return "found new delete for replace data file" in str(exc)
+            finally:
+                retry_log.setLevel(level)
+            return False
+    except Exception as exc:  # pragma: no cover - any failure means "could not establish"
+        logger.debug("concurrent-delete behavioural probe did not complete", exc_info=True)
         return CouldNotRun.from_exception(exc)
 
 

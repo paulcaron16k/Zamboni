@@ -83,6 +83,7 @@ def _caps(**overrides) -> PyIcebergCapabilities:
         "equality_deletes_readable": False,
         "delete_manifests_writable": False,
         "rewrites_keep_manifest_content": False,
+        "rewrite_sees_concurrent_deletes": False,
         "s3_signer_registered_once": False,
         "s3_signing_overlaps": False,
         "string_upper_bounds_encodable": False,
@@ -266,6 +267,46 @@ def test_the_manifest_content_probe_answers_for_the_expected_build():
         "fork pin carries the fix."
     )
     assert capabilities._rewrites_keep_manifest_content() is fork
+
+
+def test_the_concurrent_delete_probe_answers_for_the_expected_build():
+    """Fork from `maintenance/2026-11-30`: refused. Stock 0.12.0: committed (#318).
+
+    Declared by the environment, so a leg that resolved the wrong PyIceberg
+    fails here. A wrong True is caught behaviourally too:
+    test_safety's "library" cases run a real refusal with the fallback stood
+    down.
+    """
+    from tests.conftest import library_honours_spec_expected
+    from zamboni import capabilities
+
+    fork = library_honours_spec_expected()
+    assert detect().rewrite_sees_concurrent_deletes is fork, (
+        "the maintenance fork refuses a rewrite over a delete that landed while it ran, "
+        "whatever its kind and whatever followed it (#318); stock 0.12.0 commits over a "
+        "delete followed by another commit. This build answered the other way -- check "
+        "which PyIceberg the leg resolved, and that the fork pin carries the fix."
+    )
+    assert capabilities._rewrite_sees_concurrent_deletes() is fork
+
+
+@pytest.mark.parametrize(
+    ("answer", "declared"),
+    [(True, True), (False, False), ("could-not-run", False)],
+)
+def test_the_concurrent_delete_probe_defaults_to_running_the_check(monkeypatch, answer, declared):
+    """Unknown means False: Zamboni's check can only refuse more."""
+    from zamboni import capabilities
+
+    if answer == "could-not-run":
+        answer = capabilities.CouldNotRun(why="RuntimeError: probe failed")
+    monkeypatch.setattr(capabilities, "_rewrite_sees_concurrent_deletes", lambda: answer)
+
+    probed = capabilities._probe()
+
+    assert probed.capabilities.rewrite_sees_concurrent_deletes is declared
+    if declared is False and not isinstance(answer, bool):
+        assert any(line.startswith("concurrent-delete probe:") for line in probed.unobserved)
 
 
 def test_the_manifest_content_probe_is_not_run_where_no_delete_manifest_can_be_written(

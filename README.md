@@ -1085,6 +1085,7 @@ maintenance fork this repository pins and on stock PyIceberg 0.12.0 from PyPI, w
 | `equality deletes readable` | scan planning can apply equality deletes | no | no |
 | `delete manifests writable` | a manifest written as a delete manifest reads back labelled as one | yes | no |
 | `rewrites keep manifest content` | an overwrite writes a rewritten delete manifest, and a delete file's removal, as delete manifests | yes | no |
+| `rewrite sees concurrent deletes` | a rewrite is refused when a delete for one of its files landed while it ran, whatever followed | yes | no |
 | `S3 signer registered once` | every S3 filesystem keeps its own request signer, rather than sharing one | yes | no |
 | `S3 signing overlaps` | a signer waiting on its endpoint leaves fsspec's event loop free to sign another request | yes | no |
 | `library string bounds encodable` | a truncated string upper bound is rounded past the surrogate block, so it can be serialized | yes | no |
@@ -1096,8 +1097,8 @@ the build it runs on, so CI checks the fork column and, in the consumer job, the
 **Two installs of the same declared range differ here.** Both report `pyiceberg 0.12.0`;
 no version number tells them apart, which is the argument for probes in one line. Where
 stock answers no on `added files honour their spec`, `rewrite ignores unrelated append`,
-`rewrites keep manifest content`, both S3 signing rows and `library string bounds
-encodable`, Zamboni supplies the
+`rewrites keep manifest content`, `rewrite sees concurrent deletes`, both S3 signing rows
+and `library string bounds encodable`, Zamboni supplies the
 behaviour itself, and each of those fallbacks stands down on a library that already has
 it. `equality deletes readable` is no on
 both, which is why equality-delete tables stay blocked for local compaction. `delete
@@ -1121,7 +1122,9 @@ moves:
    `update_snapshot_summaries` rejects anything outside `{APPEND, OVERWRITE, DELETE}` —
    still true on 0.12.0, checked. `_ReplaceFiles` lets PyIceberg compute the summary totals
    as an overwrite and relabels the finished summary. Set
-   `CompactionConfig(snapshot_operation="overwrite")` to avoid the subclass entirely.
+   `CompactionConfig(snapshot_operation="overwrite")` to avoid the subclass, except on a
+   build whose commit validation misses a concurrent delete (the `rewrite sees concurrent
+   deletes` probe), where every commit takes it for its check (#318).
 2. **`_OverwriteFiles._existing_manifests`.** It once scanned every manifest and rewrote any
    containing a removed file; 0.12 added a partition-predicate manifest evaluator plus a
    `_build_delete_files_partition_predicate` step that derives the predicate from the removed

@@ -17,7 +17,10 @@ in exactly one place (summary construction) and the snapshot's operation is
 taken from the summary, so the relabel is the whole change.
 
 Set ``CompactionConfig.snapshot_operation = "overwrite"`` to avoid the subclass
-entirely at the cost of the less precise label.
+at the cost of the less precise label -- except on a build whose commit
+validation misses a concurrent delete (``rewrite_sees_concurrent_deletes``
+false), where every commit takes it, because its check is what stops a rewrite
+bringing deleted rows back (#318).
 """
 
 from __future__ import annotations
@@ -122,15 +125,28 @@ class _ReplaceFiles(_OverwriteFiles):
         validators that guard the files being removed: each must still exist,
         and none may have gained a delete. Those are what refuse a writer that
         touched our files (``test_a_concurrent_commit_touching_our_files_is_still_refused``).
+
+        **A second fallback, gated on its own probe, runs after either** (#318):
+        where ``capabilities.rewrite_sees_concurrent_deletes`` is false,
+        :meth:`_refuse_deletes_added_meanwhile` does what the library's
+        ``_validate_no_new_deletes_for_data_files`` should. It only refuses, so
+        running it after the library's check can add a refusal and never remove
+        one.
         """
         from pyiceberg.expressions import AlwaysFalse
 
         from .capabilities import detect
 
-        if detect().rewrite_ignores_unrelated_append or self._predicate != AlwaysFalse():
+        caps = detect()
+        if caps.rewrite_ignores_unrelated_append or self._predicate != AlwaysFalse():
             super()._validate_concurrency()
-            return
+        else:
+            self._validate_as_the_fork_does()
+        if not caps.rewrite_sees_concurrent_deletes:
+            self._refuse_deletes_added_meanwhile()
 
+    def _validate_as_the_fork_does(self) -> None:
+        """The fork's ``_validate_concurrency`` with ``_predicate`` empty (#239)."""
         from pyiceberg.table.update.validate import (
             _validate_data_files_exist,
             _validate_no_new_deletes_for_data_files,
@@ -145,6 +161,90 @@ class _ReplaceFiles(_OverwriteFiles):
             _validate_no_new_deletes_for_data_files(
                 table, window.head, None, self._deleted_data_files, window.base
             )
+
+    def _refuse_deletes_added_meanwhile(self) -> None:
+        """Refuse when a delete committed during the rewrite applies to a file it removes.
+
+        **A fallback, gated on a behavioural probe** -- the pattern of the
+        method above. The rewritten files are committed at a sequence number
+        above any delete that landed meanwhile, so such a delete stops applying
+        to the rows they carry, and the rows it removed come back. The library
+        is meant to refuse that, and on stock 0.12.0 and fork tags before
+        ``maintenance/2026-11-30`` misses two cases (#318):
+
+        * ``_validate_no_new_deletes_for_data_files`` compares each new delete
+          with the sequence number of the branch *head*, not of the snapshot
+          the rewrite began from. A delete followed by any other commit is
+          older than the head, so it was not applied, and the rewrite
+          committed over it -- a position delete as much as an equality one.
+        * ``DeleteFileIndex`` files an equality delete as a position delete
+          under its own spec and partition, so a *global* one (written under
+          an unpartitioned spec) is never matched against a data file of
+          another spec.
+
+        Where ``capabilities.rewrite_sees_concurrent_deletes`` says the library
+        refuses both, this is not called, so it cannot drift from a fixed
+        library. Otherwise it walks the commits since the rewrite began --
+        every manifest each one added, whatever the manifest is labelled, since
+        stock files an added delete in a ``data`` manifest -- and asks
+        :class:`zamboni.deletes.DeleteIndex`, the index that already applies the
+        spec's rules for equality deletes (#306), which of them apply to a
+        removed data file as of that starting snapshot. Raises PyIceberg's
+        ``ValidationException``, so the run exits 3 exactly as the library's own
+        refusal does (``maintenance._run``).
+
+        Delete files this producer removes are not checked: a delete never
+        applies to a delete file.
+        """
+        from pyiceberg.exceptions import ValidationException
+        from pyiceberg.manifest import (
+            DataFileContent,
+            ManifestEntry,
+            ManifestEntryStatus,
+        )
+        from pyiceberg.table.snapshots import ancestors_between_ids
+
+        from .deletes import DeleteIndex
+
+        window = self._commit_window
+        if window is None or window.is_empty() or window.head is None:
+            return
+        removed = [f for f in self._deleted_data_files if f.content == DataFileContent.DATA]
+        if not removed:
+            return
+
+        metadata = self._transaction._table.metadata
+        index = DeleteIndex(
+            unpartitioned_specs={
+                spec_id for spec_id, spec in metadata.specs().items() if spec.is_unpartitioned()
+            }
+        )
+        base_id = window.base.snapshot_id if window.base is not None else None
+        for snapshot in ancestors_between_ids(base_id, window.head.snapshot_id, metadata):
+            for manifest in snapshot.manifests(self._io):
+                if manifest.added_snapshot_id != snapshot.snapshot_id:
+                    continue
+                for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True):
+                    if (
+                        entry.status == ManifestEntryStatus.ADDED
+                        and entry.snapshot_id == snapshot.snapshot_id
+                        and entry.data_file.content != DataFileContent.DATA
+                    ):
+                        index.add(entry)
+
+        starting = (window.base.sequence_number or 0) if window.base is not None else 0
+        for data_file in removed:
+            as_planned = ManifestEntry.from_args(
+                status=ManifestEntryStatus.EXISTING,
+                sequence_number=starting,
+                data_file=data_file,
+            )
+            if applied := index.for_data_file(as_planned):
+                raise ValidationException(
+                    f"Cannot commit, found new delete for replace data file {data_file.file_path}: "
+                    f"{sorted(d.file_path for d in applied)} landed while the rewrite ran, and "
+                    "would stop applying to the rows it rewrites (#318)"
+                )
 
 
 class ConcurrentModification(RuntimeError):
@@ -196,7 +296,8 @@ class ReplaceCommitter:
         Guarded here as well as in :meth:`_ReplaceFiles.__init__`, because the
         producer class is chosen at **runtime** and two of the three choices are
         not ``_ReplaceFiles``: ``snapshot_operation="overwrite"``, a documented
-        option, selects the stock ``_OverwriteFiles``, and so does a build whose
+        option, selects the stock ``_OverwriteFiles`` (where the build sees
+        concurrent deletes, #318), and so does a build whose
         ``replace_summary_supported`` is true -- a *future* PyIceberg, which is
         exactly the kind most likely to carry the pruning defect the guard exists
         for. ``ReplaceCommitter`` is exported from :mod:`zamboni`, so a library
@@ -252,8 +353,14 @@ class ReplaceCommitter:
         # past an unrelated append (#239). `snapshot_operation="overwrite"`
         # takes the stock producer regardless -- it is the escape hatch from
         # private subclasses, and so from both fallbacks.
-        needs_subclass = want_replace and not (
-            caps.replace_summary_supported and caps.rewrite_ignores_unrelated_append
+        #
+        # Except where the library misses a concurrent delete (#318): then
+        # every commit takes `_ReplaceFiles`, "overwrite" included, because its
+        # check is the only thing standing between the rewrite and deleted rows
+        # coming back. `_summary` restores whichever label was asked for.
+        needs_subclass = not caps.rewrite_sees_concurrent_deletes or (
+            want_replace
+            and not (caps.replace_summary_supported and caps.rewrite_ignores_unrelated_append)
         )
         producer_cls = self._producer_cls or (_ReplaceFiles if needs_subclass else _OverwriteFiles)
         operation = Operation.REPLACE if want_replace else Operation.OVERWRITE
