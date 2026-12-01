@@ -1188,8 +1188,8 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.30,<2" },
     { name = "psutil", specifier = ">=7.0" },
     { name = "pyarrow", specifier = ">=18" },
-    { name = "pyiceberg", extras = ["pyarrow", "sql-sqlite"], git = "https://github.com/paulcaron16k/iceberg-python.git?tag=maintenance%2F2026-11-30" },
-    { name = "pyiceberg", extras = ["sql-sqlite"], marker = "extra == 'sql'", git = "https://github.com/paulcaron16k/iceberg-python.git?tag=maintenance%2F2026-11-30" },
+    { name = "pyiceberg", extras = ["pyarrow", "sql-sqlite"], git = "https://github.com/paulcaron16k/iceberg-python.git?tag=maintenance%2F2026-11-30.2" },
+    { name = "pyiceberg", extras = ["sql-sqlite"], marker = "extra == 'sql'", git = "https://github.com/paulcaron16k/iceberg-python.git?tag=maintenance%2F2026-11-30.2" },
     { name = "pyiceberg-core", specifier = ">=0.10.1,<0.11" },
     { name = "pyspark", marker = "extra == 'spark-lib'", specifier = ">=3.5,<5" },
     { name = "pyspark-client", marker = "extra == 'spark'", specifier = ">=4.0,<5" },
@@ -2634,7 +2634,7 @@ wheels = [
 [[package]]
 name = "pyiceberg"
 version = "0.12.0"
-source = { git = "https://github.com/paulcaron16k/iceberg-python.git?tag=maintenance%2F2026-11-30#e31148e086349767d2b1b1538a84beb1985525d5" }
+source = { git = "https://github.com/paulcaron16k/iceberg-python.git?tag=maintenance%2F2026-11-30.2#37eecdd21165ca7a3bbcfd5829508fb39012a206" }
 dependencies = [
     { name = "cachetools" },
     { name = "click" },

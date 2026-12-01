@@ -28,7 +28,7 @@ probe                            kind             cost  a wrong answer
 ``prunes_manifests_by_predicate`` structural    0.3 ms  fallback only; cannot decide
 ``derives_delete_predicate``     behavioural  143.0 ms  rows counted twice
 ``added_files_honour_spec``      behavioural  169.5 ms  metadata written under a wrong spec
-``equality_deletes_readable``    structural     0.3 ms  raises during scan planning
+``equality_deletes_readable``    structural     0.3 ms  converted by #11, see below
 ``delete_manifests_writable``    behavioural    3.2 ms  a delete manifest labelled ``data``
 ===============================  ==========  =========  ==============================
 
@@ -78,6 +78,15 @@ check down on a build that commits a rewrite over a delete and brings its rows
 back; a wrong False runs the check beside a library that already refuses,
 which costs a manifest walk and can only over-refuse.
 
+``equality_deletes_readable`` became behavioural in #11: it commits a table, a
+real equality delete file and another append, and scans. Measured 2026-11-30,
+Python 3.13, three processes, calling it directly twice: on the fork at
+``maintenance/2026-11-30.2``, 3101-4191 ms first (imports included), then
+353-810 ms; on stock 0.12.0, which stops at the planner's refusal,
+2132-2226 ms first, then 578-677 ms (two processes). A wrong True drops the
+compaction blocker on a build that would write a table's rows without its
+equality deletes; a wrong False keeps refusing a table it could compact.
+
 ``detect()`` is **330 ms** cold, and since ZMBNI-88 that is paid once per
 install rather than once per process, so the cost argument that once justified
 leaving a probe structural has largely expired.
@@ -105,10 +114,10 @@ not silent:
 * ``streaming_write_supported`` -- since ZMBNI-16 it sits behind opt-in config
   whose default is off. Wrong-True raises inside PyIceberg; wrong-False
   bin-packs locally, which is the default path anyway.
-* ``equality_deletes_readable`` -- wrong-True raises during scan planning, and
-  the conversion is *harder than the thing it protects*: PyIceberg cannot write
-  equality deletes, so a behavioural probe would have to fabricate one through
-  the same private reach it is meant to replace.
+
+``equality_deletes_readable`` was listed here until #11 converted it. A grep for
+the planner's refusal cannot tell a build that applies equality deletes from one
+that plans them and skips them on read, and the second brings deleted rows back.
 
 Each probe's unknown-answer default is chosen per probe for the safe direction
 and says which direction that is at the point it is applied.
@@ -451,6 +460,7 @@ def _probe() -> Probed:
     # it rewrites, so the table-level probe runs only where the writer probe held.
     keeps_content = _rewrites_keep_manifest_content() if delete_manifests is True else False
     sees_deletes = _rewrite_sees_concurrent_deletes()
+    eq_readable = _equality_deletes_readable()
     signs_once = _s3_signer_registered_once()
     signing_overlaps = _s3_signing_overlaps()
 
@@ -462,6 +472,7 @@ def _probe() -> Probed:
             ("delete-manifest probe", delete_manifests),
             ("manifest-content probe", keeps_content),
             ("concurrent-delete probe", sees_deletes),
+            ("equality-delete probe", eq_readable),
             ("S3 signer probe", signs_once),
             ("S3 signing-overlap probe", signing_overlaps),
         )
@@ -481,9 +492,6 @@ def _probe() -> Probed:
         prunes_manifests_by_predicate=prunes,
         derives_delete_predicate=derives,
         pruning_evidence=evidence,
-        # Unknown -> assume the "unsupported" guard is present, i.e. NOT
-        # readable. Failing the other way would drop the equality-delete
-        # blocker and let compaction resurrect deleted rows.
         # Unknown -> assume absent. Declaring a layout feature we could not
         # demonstrate is how a configured evolution gets silently ignored.
         added_files_honour_spec=added_files is True,
@@ -491,7 +499,10 @@ def _probe() -> Probed:
         # runs. That direction can only over-refuse (exit 3, nothing written);
         # the other would skip a library check on a build nobody observed.
         rewrite_ignores_unrelated_append=unrelated_append is not False,
-        equality_deletes_readable=not _guard_anywhere_in_scan_planning(),
+        # Unknown -> assume NOT readable, so the compaction blocker stays.
+        # Failing the other way would let compaction write a table's rows
+        # without its equality deletes, bringing the deleted rows back.
+        equality_deletes_readable=eq_readable is True,
         # Unknown -> assume NOT writable. Nothing rewrites a delete manifest
         # yet (#9), so today this only picks the limitation's wording. Once
         # something does, guessing the other way would let it rewrite a delete
@@ -1168,33 +1179,94 @@ def _s3_signing_overlaps() -> bool | CouldNotRun:
         return CouldNotRun.from_exception(exc)
 
 
-def _guard_anywhere_in_scan_planning() -> bool:
-    """Does *any* of scan planning still refuse equality deletes?
+def _equality_deletes_readable() -> bool | CouldNotRun:
+    """Does a scan apply an equality delete, by the spec's rules?
 
-    This looks at the whole ``pyiceberg.table`` module rather than at one
-    function, and that is the second version of this probe. The first inspected
-    ``DataScan._plan_files_local`` alone, which held the guard inline in 0.11.1.
-    On unreleased main the planner was extracted (``BaseScan`` /
-    ``ManifestGroupPlanner``) and that method became a five-line delegation, so
-    the probe found no guard and reported equality deletes as **readable** --
-    while the refusal was alive and well one call deeper. A false positive on
-    the probe whose whole job is preventing compaction from resurrecting
-    deleted rows.
+    **Behavioural since #11**, and the third version of this probe. The first
+    looked for the refusal inline in ``DataScan._plan_files_local``; on a main
+    that extracted the planner it found none and said "readable" while the
+    refusal lived one call deeper. The second searched the whole
+    ``pyiceberg.table`` module for the message, which can only go wrong one way
+    on a build that refuses. But it said "readable" on any build that dropped
+    the message, and the shape upstream proposed (apache/iceberg-python#3285)
+    indexes equality deletes and *skips them on read*. On that build compaction
+    would bring deleted rows back. The grep could not tell, so the probe now
+    reads.
 
-    Searching the module is cruder and far harder to break: the guard has to
-    disappear from the file entirely before this says "readable". The failure
-    mode it leaves is the safe one -- a stray mention in a comment would make us
-    refuse a table we could have compacted, which costs a skipped optimisation
-    rather than data.
+    The smallest table that shows the rules that decide what survives:
+    * rows ``k`` = 1, 2, null;
+    * one equality delete of ``k`` in (2, null), committed after them;
+    * then 2 appended again.
+    A scan must return ``[1, 2]``:
+    * the delete applies (2 and null go);
+    * null matches null;
+    * the delete does not reach a row written after it.
+    A build that refuses in planning, or returns anything else, answers False.
+    The delete is a real Parquet file, since it is read. It is committed in a
+    delete manifest through :class:`zamboni.testing._CommitDeleteFiles`, so a
+    build that cannot write one still files it where a planner looks.
+
+    Returns :class:`CouldNotRun` when the probe could not run; the caller then
+    keeps the compaction blocker, which can only refuse.
     """
-    needle = "does not yet support equality deletes"
     try:
-        import pyiceberg.table as table_module
+        import tempfile
 
-        return needle in inspect.getsource(table_module)
-    except (OSError, TypeError):  # pragma: no cover - source unavailable
-        # Frozen, vendored or zipapp: assume the guard is there.
-        return True
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from pyiceberg.catalog.sql import SqlCatalog
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
+        from pyiceberg.schema import Schema
+        from pyiceberg.table.snapshots import Operation
+        from pyiceberg.typedef import Record
+        from pyiceberg.types import IntegerType, NestedField
+
+        from .testing import _CommitDeleteFiles
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        return CouldNotRun.from_exception(exc)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zamboni-probe-") as root:
+            catalog = SqlCatalog(
+                "zamboni_probe", uri=f"sqlite:///{root}/c.db", warehouse=f"file://{root}"
+            )
+            catalog.create_namespace("probe")
+            schema = Schema(NestedField(1, "k", IntegerType(), required=False))
+            tbl = catalog.create_table("probe.t", schema=schema, properties={"format-version": "2"})
+            arrow = schema_to_pyarrow(schema)
+            tbl.append(pa.table({"k": pa.array([1, 2, None], type=pa.int32())}, schema=arrow))
+
+            path = f"file://{root}/eq.parquet"
+            rows = pa.table({"k": pa.array([2, None], type=pa.int32())}, schema=arrow)
+            with tbl.io.new_output(path).create() as fh:
+                pq.write_table(rows, fh)
+            delete = DataFile.from_args(
+                content=DataFileContent.EQUALITY_DELETES,
+                file_path=path,
+                file_format=FileFormat.PARQUET,
+                partition=Record(),
+                record_count=rows.num_rows,
+                file_size_in_bytes=len(tbl.io.new_input(path)),
+                equality_ids=[1],
+            )
+            delete.spec_id = tbl.spec().spec_id
+            with (
+                tbl.transaction() as tx,
+                _CommitDeleteFiles(operation=Operation.DELETE, transaction=tx, io=tbl.io) as add,
+            ):
+                add.append_data_file(delete)
+            tbl.append(pa.table({"k": pa.array([2], type=pa.int32())}, schema=arrow))
+
+            try:
+                read = tbl.scan().to_arrow().column("k").to_pylist()
+            except (ValueError, NotImplementedError):
+                logger.debug("equality-delete probe: the scan refused", exc_info=True)
+                return False
+            return sorted(read, key=lambda k: (k is None, k)) == [1, 2]
+    except Exception as exc:  # pragma: no cover - any failure means "could not establish"
+        logger.debug("equality-delete behavioural probe did not complete", exc_info=True)
+        return CouldNotRun.from_exception(exc)
 
 
 def _delete_manifests_writable() -> bool | CouldNotRun:

@@ -587,7 +587,7 @@ sequenceDiagram
 |---|---|
 | Cannot emit `Operation.REPLACE` — `update_snapshot_summaries` rejects it, in 0.11.1 **and** `main` | `_ReplaceFiles` computes the summary as an overwrite and relabels |
 | `_SnapshotProducer._manifests` declared the added manifest under the **default** spec while grouping deleted entries by each file's own spec | Fixed in the maintenance fork, which Zamboni resolves PyIceberg from; `capabilities.added_files_honour_spec` probes for it behaviourally, and `MultiSpecReplaceFiles` falls back to doing it in the committer where a build lacks it -- so the feature is available everywhere and the override is dead code on the fork |
-| Scan planning raises on **equality deletes** | Such tables are blocked, capability-gated so the block lifts automatically |
+| Scan planning raised on **equality deletes**, in 0.12.0 and on `main` | Fixed in the maintenance fork (`maintenance/2026-11-30.2`, #11): planning indexes them and `ArrowScan` applies them by value. The behavioural probe `equality_deletes_readable` gates compaction, so on stock such a table is still refused (exit 3) |
 | No streaming write path (`_dataframe_to_data_files` takes a `pa.Table`) | Bin-packing done locally; native path used when a build has it |
 | Partitioned streaming writes unsupported (apache/iceberg-python#2152) | Partitioned tables always bin-pack locally |
 | `add_files` cannot infer non-order-preserving partition values | Writes go through `_dataframe_to_data_files`, which derives the key from data |
@@ -654,7 +654,11 @@ changes who authenticates, not what may be deleted.
 - **Partition evolution needs one unambiguous time field.** A compound spec evolves when
   exactly one field matches the rule's granularity; two that do are skipped, because
   `older_than_days` is measured from a window end and two fields give two answers.
-- **Equality deletes are blocked**, pending upstream support.
+- **Equality deletes are applied by compaction** on the maintenance fork (#11), and the
+  delete files are cleared by `remove-dangling-deletes` after it. On stock PyIceberg, which
+  refuses them in scan planning, such a table is still blocked. A large *global* delete
+  (one under an unpartitioned spec) costs memory on every file it applies to: see the user
+  guide's memory section.
 - **`max-ref-age-ms` is applied**, dropping the ref so its snapshots can expire, but only
   when configured — the default is "not set", because removing a named tag or branch destroys
   metadata someone chose to create. `main` is exempt.

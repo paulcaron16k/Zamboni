@@ -261,7 +261,9 @@ class TableCompactor:
             )
 
         blockers = profile.blockers
-        if profile.position_delete_files and self._config.dangling_delete_policy == "block":
+        if (
+            profile.position_delete_files or profile.equality_delete_files
+        ) and self._config.dangling_delete_policy == "block":
             blockers = blockers + [
                 f
                 for f in profile.findings

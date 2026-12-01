@@ -333,16 +333,20 @@ def test_the_deployments_engine_reaches_the_record_the_decision_reads(
     spec, the one shape Spark's own compaction leaves its equality delete
     files on (#301); whether Spark is offered it depends on the PyIceberg
     build's dangling-delete removal (#305), which the local engine's answer
-    never would."""
+    never would.
+
+    Since #11 the local engine offers it too, wherever its PyIceberg reads
+    equality deletes, so on the fork every engine's answer is the same and
+    only the record's `engine` tells them apart. This used to skip there,
+    which dropped that half as well; it runs on every build now, and the
+    answers still differ on stock, where the local engine refuses such a
+    table, so the `consumer` leg is where an answer taken from the wrong
+    engine fails."""
     import os
 
     from zamboni.maintainers import offers_equality_deletes_to_pressure
 
     eligible = offers_equality_deletes_to_pressure(engine, partition_specs=1, partitioned=False)
-    if eligible is offers_equality_deletes_to_pressure(
-        "local", partition_specs=1, partitioned=False
-    ):
-        pytest.skip(f"{engine} and local agree on db.mor here, so this cannot tell which answered")
 
     workdir = tmp_path / "work"
     workdir.mkdir()

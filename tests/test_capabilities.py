@@ -452,26 +452,48 @@ def test_equality_delete_blocker_follows_the_capability(session, unpartitioned, 
 # confidently and wrongly is worse than one that cannot answer.
 
 
-def test_the_equality_delete_probe_agrees_with_the_installed_source():
-    """If the refusal exists anywhere in scan planning, we must not claim readable.
+def test_the_equality_delete_probe_answers_for_the_expected_build():
+    """Fork from `maintenance/2026-11-30.2`: a scan applies equality deletes.
+    Stock 0.12.0: planning refuses them (#11).
 
-    Deliberately checks the *module*, not one function. The first version of
-    this probe inspected `DataScan._plan_files_local` alone; 0.12 extracted the
-    planner and left that method a five-line delegation, so the probe stopped
-    finding a guard that was very much still there. Narrowing it back would
-    reintroduce exactly that, and this fails if anyone does.
+    This test used to compare the probe with a grep of `pyiceberg.table` for
+    the planner's refusal, which the probe then was. The grep could not tell a
+    build that applies equality deletes from one that plans them and skips
+    them on read, and the fork still carries the message on its REST planning
+    path, so it would now say "not readable" on a build that reads them.
+    Declared by the environment instead, like the other probes; a build that
+    plans and skips is
+    test_equality_deletes.py's test_the_probe_is_false_where_deletes_are_planned_but_not_applied.
     """
-    import inspect
+    from tests.conftest import library_honours_spec_expected
+    from zamboni import capabilities
 
-    import pyiceberg.table as table_module
-
-    guard_present = "does not yet support equality deletes" in inspect.getsource(table_module)
-
-    assert detect().equality_deletes_readable is not guard_present, (
-        "the probe disagrees with the installed PyIceberg: guard "
-        f"{'present' if guard_present else 'absent'}, probe says "
-        f"readable={detect().equality_deletes_readable}"
+    fork = library_honours_spec_expected()
+    assert detect().equality_deletes_readable is fork, (
+        "the maintenance fork applies equality deletes on read (#11); stock 0.12.0 refuses "
+        "them in scan planning. This build answered the other way -- check which PyIceberg "
+        "the leg resolved, and that the fork pin carries the fix."
     )
+    assert capabilities._equality_deletes_readable() is fork
+
+
+@pytest.mark.parametrize(
+    ("answer", "declared"),
+    [(True, True), (False, False), ("could-not-run", False)],
+)
+def test_the_equality_delete_probe_defaults_to_keeping_the_blocker(monkeypatch, answer, declared):
+    """Unknown means not readable: the compaction blocker can only refuse."""
+    from zamboni import capabilities
+
+    if answer == "could-not-run":
+        answer = capabilities.CouldNotRun(why="RuntimeError: probe failed")
+    monkeypatch.setattr(capabilities, "_equality_deletes_readable", lambda: answer)
+
+    probed = capabilities._probe()
+
+    assert probed.capabilities.equality_deletes_readable is declared
+    if declared is False and not isinstance(answer, bool):
+        assert any(line.startswith("equality-delete probe:") for line in probed.unobserved)
 
 
 def test_the_delete_manifest_probe_agrees_with_the_installed_writer(tmp_path):

@@ -1149,6 +1149,70 @@ def test_spark_reads_a_dangling_delete_removal_as_a_removed_delete_file(
 
 
 @pytest.mark.spark
+@pytest.mark.parametrize("shape", ["unpartitioned", "partitioned", "evolved"])
+def test_spark_reads_what_local_maintenance_left_of_an_equality_delete_table(
+    spark_env, session, request, shape
+):
+    """#11: the local engine's half of test_spark_maintenance_clears_equality_deletes.
+
+    The same table and delete, maintained by the local engine -- compaction,
+    then remove-dangling-deletes -- and read back by Spark, which has applied
+    equality deletes all along. The rows are what Spark read before; the files
+    hold no deleted row; and no delete file is left, as the local engine's
+    `clears_equality_deletes` declares.
+    """
+    from zamboni import maintain
+    from zamboni.capabilities import detect
+    from zamboni.maintainers import Operation
+    from zamboni.tableconfig import TableConfig
+    from zamboni.testing import write_equality_deletes
+
+    if not detect().equality_deletes_readable:
+        pytest.skip(
+            "this PyIceberg build cannot read equality deletes, so the local engine refuses"
+        )
+    identifier, partition = _spark_equality_delete_table(session, request, shape)
+    write_equality_deletes(
+        session.table(identifier), {"id": sorted(EQUALITY_DELETED)}, partition=partition
+    )
+    spark = spark_maintainer(spark_env, session).connect()
+
+    def ids() -> list[int]:
+        spark.sql(f"REFRESH TABLE iceberg.{identifier}").collect()
+        return sorted(row[0] for row in spark.sql(f"SELECT id FROM iceberg.{identifier}").collect())
+
+    survivors = sorted(set(range(12)) - EQUALITY_DELETED)
+    assert ids() == survivors, "Spark does not read the simulated delete: this proves nothing"
+
+    namespace, name = identifier.split(".")
+    config = TableConfig.from_dict(
+        {
+            "version": 2,
+            "warehouse": spark_env["WAREHOUSE_NAME"],
+            "namespaces": {namespace: {"tables": {name: {"delete_file_threshold": 1}}}},
+        }
+    )
+    report = maintain(
+        session,
+        table_config=config,
+        operations=[Operation.COMPACT, Operation.REMOVE_DANGLING_DELETES],
+        commit=True,
+    )
+
+    assert [(o.operation, o.exit_code) for o in report.outcomes] == [
+        (Operation.COMPACT, 0),
+        (Operation.REMOVE_DANGLING_DELETES, 0),
+    ], [o.describe() for o in report.outcomes]
+    assert ids() == survivors, "local maintenance changed what Spark reads"
+    assert sum(physically_live(session, identifier)) == len(survivors), (
+        "the rewritten files still hold deleted rows"
+    )
+    assert equality_delete_signals(session, identifier) == (0, 0), (
+        f"{shape}: delete files outlived the local maintenance line"
+    )
+
+
+@pytest.mark.spark
 @pytest.mark.parametrize("path", ["library", "fallback"])
 def test_spark_keeps_a_row_deleted_while_a_rewrite_ran(
     spark_env, session, request, monkeypatch, path

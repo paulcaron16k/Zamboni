@@ -88,12 +88,20 @@ class LocalMaintainer(Maintainer):
             # The probe, and the same one `_compact_support` and the compaction
             # blocker in profile.py read, so the three cannot disagree.
             compacts_equality_deletes=probes.equality_deletes_readable,
-            # Not measured: no PyIceberg line reads equality deletes yet
-            # (ZMBNI-705), so no local compaction of such a table has ever run
-            # to show whether it removes their files. False is the direction
-            # that costs a missed pressure offer rather than one repeated at
-            # every check; measure it when the probe first answers true.
-            clears_equality_deletes=EqualityDeleteClearing.NONE,
+            # Measured once the probe first answered true (#11, fork
+            # `maintenance/2026-11-30.2`): compaction applies the deletes as it
+            # rewrites, and Zamboni's own `remove-dangling-deletes`, which runs
+            # after it, then finds each delete file applying to nothing and
+            # removes it -- on an unpartitioned, a partitioned and an evolved
+            # table alike (test_the_local_maintenance_line_applies_and_clears_equality_deletes).
+            # So every table, wherever that removal can run on this build, as
+            # for Spark; and nowhere the compaction itself cannot run, since
+            # `compacts_equality_deletes` is false there and the two must agree.
+            clears_equality_deletes=(
+                EqualityDeleteClearing.ALL
+                if probes.equality_deletes_readable and dangling_delete_support(probes).usable
+                else EqualityDeleteClearing.NONE
+            ),
             operations={
                 Operation.COMPACT: cls._compact_support(probes),
                 Operation.EXPIRE: OperationSupport(

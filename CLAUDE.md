@@ -298,8 +298,8 @@ password key, because neither maintainer accepts one.
    Action is pinned to a SHA that dependabot watches. It also validates the
    `FR-` references in every doc against `plan.md`, and the hash of the frozen
    `docs/tasks_historical.md`. If you add a checkable claim, add the check.
-4. **Workarounds explain themselves in place** — `_guard_anywhere_in_scan_planning`
-   in `capabilities.py`, the `fs.s3.impl` mapping in the compose file. Several things here look like
+4. **Workarounds explain themselves in place** — the message match in
+   `capabilities._rewrite_sees_concurrent_deletes`, the `fs.s3.impl` mapping in the compose file. Several things here look like
    removable dead code and are not. If you remove something as dead, the commit
    message says how you established that.
 5. Every file under `src/` and `scripts/` carries `# SPDX-License-Identifier:

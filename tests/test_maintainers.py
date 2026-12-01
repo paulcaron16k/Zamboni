@@ -155,7 +155,9 @@ def test_pressure_eligibility_needs_compaction_to_apply_and_clear_equality_delet
     compaction clears unless the table's only spec is unpartitioned, and
     Zamboni's own dangling-delete removal, run after it, clears the rest
     wherever this PyIceberg build can run that removal. The local engine
-    follows its PyIceberg probe and has never been measured clearing them."""
+    compacts them where its PyIceberg probe says it can read them, and its
+    maintenance line then clears them on every table (#11,
+    test_the_local_maintenance_line_applies_and_clears_equality_deletes)."""
     from zamboni import maintainers
     from zamboni.capabilities import detect
     from zamboni.maintainers.local import dangling_delete_support
@@ -166,7 +168,12 @@ def test_pressure_eligibility_needs_compaction_to_apply_and_clear_equality_delet
         if (caps := maintainers.get(name).capabilities())
     }
     assert declared == {
-        "local": (detect().equality_deletes_readable, EqualityDeleteClearing.NONE),
+        "local": (
+            detect().equality_deletes_readable,
+            EqualityDeleteClearing.ALL
+            if detect().equality_deletes_readable and dangling_delete_support(detect()).usable
+            else EqualityDeleteClearing.NONE,
+        ),
         "spark": (
             True,
             EqualityDeleteClearing.ALL
@@ -189,13 +196,13 @@ def test_support_is_three_valued_in_practice_not_just_in_theory():
     """If every declaration were FULL or UNSUPPORTED the third state would be
     dead weight. These are the real ones, from the engine comparison.
 
-    Local compaction refuses a table with equality deletes on every build
-    that cannot read them, which is every build measured (README probe
-    table). The two `expire` declarations are PARTIAL on every build too.
-    Local dangling-delete removal was the example here until #9 made it FULL.
+    The two `expire` declarations are PARTIAL on every build. Local compaction
+    was the example here until the fork read equality deletes (#11): it is
+    PARTIAL exactly where the build cannot, which stock still cannot. Local
+    dangling-delete removal was one until #9 made it FULL.
     """
     local = LocalMaintainer.capabilities().of(Operation.COMPACT).support
-    assert local is Support.PARTIAL
+    assert local is (Support.FULL if detect().equality_deletes_readable else Support.PARTIAL)
     assert TrinoMaintainer.capabilities().of(Operation.EXPIRE).support is Support.PARTIAL
     assert SparkMaintainer.capabilities().of(Operation.EXPIRE).support is Support.PARTIAL
 

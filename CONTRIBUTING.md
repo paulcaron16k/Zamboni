@@ -364,9 +364,10 @@ Several things in this codebase look like removable dead code and are not. The
 convention is that a workaround explains itself in place, with an issue link
 where one exists. Two examples worth reading before changing anything nearby:
 
-- `_guard_anywhere_in_scan_planning` in `capabilities.py`, which searches a
-  whole module rather than one function, because the first version inspected one
-  function and reported a guard as absent after upstream extracted the planner;
+- `_rewrite_sees_concurrent_deletes` in `capabilities.py`, which matches
+  `_validate_no_new_deletes_for_data_files`' own refusal message rather than any
+  refusal, because stock refuses
+  the same rewrite over its append for another reason (#239, #318);
 - the `fs.s3.impl` mapping in `dev-stack/docker-compose.yaml`, without which
   exactly one of the six operations fails while the other five pass.
 
