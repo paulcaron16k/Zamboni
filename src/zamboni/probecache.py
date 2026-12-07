@@ -55,8 +55,8 @@ logger = logging.getLogger(__name__)
 # 2: rewrite_ignores_unrelated_append (#239); 3: s3_signer_registered_once (#245);
 # 4: s3_signing_overlaps (#250); 5: string_upper_bounds_encodable (#303);
 # 6: rewrites_keep_manifest_content (#315); 7: rewrite_sees_concurrent_deletes (#318);
-# 8: equality_deletes_readable made behavioural (#11)
-CACHE_SCHEMA = 8
+# 8: equality_deletes_readable made behavioural (#11); 9: manifest_evaluator_reentrant (#313)
+CACHE_SCHEMA = 9
 
 #: Both are fingerprinted: PyIceberg because it is what the probes ask about,
 #: Zamboni because it is what does the asking.

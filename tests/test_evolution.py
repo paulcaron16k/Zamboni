@@ -609,6 +609,140 @@ def test_every_file_we_replace_is_marked_deleted(session, daily):
     )
 
 
+# -- one manifest judged by another's bounds (#313) ----------------------------
+
+
+@pytest.mark.parametrize("path", ["library", "fallback"])
+def test_a_manifest_is_judged_by_its_own_bounds_while_another_is_judged(
+    session, daily, monkeypatch, path
+):
+    """#313: a rewrite finds every file it replaces, whatever the pool interleaves.
+
+    `_OverwriteFiles._deleted_entries` judges the parent snapshot's manifests on
+    the `ExecutorFactory` pool through **one** evaluator per spec, and on 0.12.0
+    `_ManifestEvalVisitor.eval` stores the manifest's partition summaries on
+    that instance before visiting the predicate. A thread switch between the
+    store and the first leaf judges manifest A by manifest B's bounds. When A
+    holds a file being replaced and B does not, A is skipped and
+    `_validate_required_deletes` raises "Missing required files to delete" --
+    the failure #313 saw once in a loaded `make ci`, and
+    apache/iceberg-python#4031 reports in about 1 in 700 production overwrites.
+
+    The switch is made, not waited for, and made the same way every run. At the
+    first leaf of a January manifest's judgment (its file is being replaced),
+    a recent day's manifest (its file is not) is judged through the evaluator
+    the producer handed `_deleted_entries` -- what another pool thread does.
+    The pool is one worker for that call, so no third judgment can land between
+    the two and decide the outcome by scheduling. A first version raced two
+    real threads, and other January judgments landing after B's made the
+    negative case pass in 5 of 8 runs.
+
+    "library" is the build's own evaluator, with `_ReplaceFiles`' copy stood
+    down, and skips where the probe says the build shares one. "fallback"
+    forces the probe false, so only `_ReplaceFiles._build_manifest_evaluator`
+    stands between the interleaving and the refusal -- on the fork, where the
+    probe holds, the only run that exercises it. Each fails without its fix:
+    "library" on a build without apache/iceberg-python#4064, "fallback" with
+    the override removed.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    from pyiceberg.expressions import visitors
+    from pyiceberg.table.update.snapshot import _OverwriteFiles
+    from pyiceberg.utils.concurrent import ExecutorFactory
+
+    import zamboni.capabilities as capabilities_module
+
+    reentrant = path == "library"
+    if reentrant and not capabilities_module.detect().manifest_evaluator_reentrant:
+        pytest.skip("this build shares one evaluator between threads: the fallback's case")
+    forced = replace(capabilities_module.detect(), manifest_evaluator_reentrant=reentrant)
+    monkeypatch.setattr(capabilities_module, "detect", lambda: forced)
+
+    january_ends = (dt.date(2026, 2, 1) - dt.date(1970, 1, 1)).days
+
+    def is_january(summaries) -> bool:
+        lower = summaries[0].lower_bound
+        return int.from_bytes(lower, "little", signed=True) < january_ends
+
+    recent = next(
+        m for m in daily.current_snapshot().manifests(io=daily.io) if not is_january(m.partitions)
+    )
+    handed_out: list = []
+    inner: list[bool] = []
+    original_equal = visitors._ManifestEvalVisitor.visit_equal
+    original_entries = _OverwriteFiles._deleted_entries
+
+    def visit_equal(self, term, literal):
+        if handed_out and not inner and is_january(self.partition_fields):
+            inner.append(False)  # claimed first: the inner judgment has leaves too
+            inner[0] = handed_out[-1](recent)
+        return original_equal(self, term, literal)
+
+    def deleted_entries(self):
+        build = self._build_manifest_evaluator
+
+        def recording(spec_id):
+            handed_out.append(build(spec_id))
+            return handed_out[-1]
+
+        self._build_manifest_evaluator = recording
+        with ThreadPoolExecutor(max_workers=1) as one, pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ExecutorFactory, "get_or_create", staticmethod(lambda: one))
+            try:
+                return original_entries(self)
+            finally:
+                del self._build_manifest_evaluator
+
+    doomed = {f.data_file.file_path for f in profile_table(daily).live_files}
+    config = TableConfig(warehouse="w", defaults=settings())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(visitors._ManifestEvalVisitor, "visit_equal", visit_equal)
+        mp.setattr(_OverwriteFiles, "_deleted_entries", deleted_entries)
+        result = TableCompactor.from_table_config(
+            session, "db.daily", config, base=CompactionConfig()
+        ).execute()
+
+    assert inner == [False], "no recent day's manifest was judged inside a January one"
+    assert result.evolved, "no evolution group ran"
+    live = {f.data_file.file_path for f in profile_table(session.table("db.daily")).live_files}
+    assert len(doomed - live) == 8, "the eight January day files were not all replaced"
+
+
+@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "shared"])
+def test_the_overwrite_label_takes_our_producer_where_the_library_shares_an_evaluator(
+    session, daily, monkeypatch, reentrant
+):
+    """`snapshot_operation="overwrite"` takes the stock producer, which has no
+    copy of the evaluator -- so not on a build that shares one (#313). Every
+    other reason to take ours is forced away, so this probe alone decides."""
+    from dataclasses import replace
+
+    import zamboni.capabilities as capabilities_module
+    from zamboni.committer import ReplaceCommitter, _ReplaceFiles
+
+    forced = replace(
+        capabilities_module.detect(),
+        rewrite_sees_concurrent_deletes=True,
+        manifest_evaluator_reentrant=reentrant,
+    )
+    monkeypatch.setattr(capabilities_module, "detect", lambda: forced)
+    built: list[type] = []
+    original_init = _ReplaceFiles.__init__
+
+    def recording_init(self, *args, **kwargs):
+        built.append(type(self))
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(_ReplaceFiles, "__init__", recording_init)
+    (kept, *_) = [f.data_file for f in profile_table(daily).live_files]
+
+    ReplaceCommitter(snapshot_operation="overwrite").commit(daily, removed=[kept], added=[kept])
+
+    assert built == ([] if reentrant else [_ReplaceFiles])
+
+
 # -- a coarsened month converges, however its files arrive (#290) -------------
 
 

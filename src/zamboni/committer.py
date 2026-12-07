@@ -20,15 +20,19 @@ Set ``CompactionConfig.snapshot_operation = "overwrite"`` to avoid the subclass
 at the cost of the less precise label -- except on a build whose commit
 validation misses a concurrent delete (``rewrite_sees_concurrent_deletes``
 false), where every commit takes it, because its check is what stops a rewrite
-bringing deleted rows back (#318).
+bringing deleted rows back (#318); and on one that shares a manifest evaluator
+between threads (``manifest_evaluator_reentrant`` false), where only it keeps a
+rewrite from being refused for files it can see (#313).
 """
 
 from __future__ import annotations
 
+import copy
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from pyiceberg.manifest import DataFile
+from pyiceberg.manifest import DataFile, ManifestFile
 from pyiceberg.table import Table
 from pyiceberg.table.snapshots import Operation, Summary
 from pyiceberg.table.update.snapshot import _OverwriteFiles
@@ -95,6 +99,39 @@ class _ReplaceFiles(_OverwriteFiles):
             self._operation = wanted
         # Summary is a frozen pydantic model, so rebuild rather than mutate.
         return Summary(operation=wanted, **summary.additional_properties)
+
+    def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
+        """Judge each manifest on its own copy of the evaluator, where the library shares one.
+
+        **A fallback, gated on a behavioural probe** (#313). The library builds
+        one evaluator per spec and ``_OverwriteFiles._deleted_entries`` calls it
+        from the ``ExecutorFactory`` pool; on 0.12.0 its ``eval`` keeps the
+        manifest's partition summaries on that one instance, so a thread switch
+        judges a manifest by another's bounds. When it skips the manifest that
+        holds a replaced file, the commit is refused with "Missing required
+        files to delete" -- a refusal, never a wrong commit, but the whole
+        rewrite is thrown away. apache/iceberg-python#4031 reports about 1 in
+        700 overwrites on tables with many manifests.
+
+        Where ``capabilities.manifest_evaluator_reentrant`` holds (the fork from
+        ``maintenance/2026-12-07``, which carries #4064's fix), this is
+        ``super()``. Otherwise each call evaluates on a shallow copy of the
+        library's visitor, which is #4064's fix applied from outside: the bound
+        predicate stays shared and read-only, and the summaries ``eval`` stores
+        land on the copy. Built through ``super()``, so any change to how the
+        library binds the predicate is inherited rather than re-implemented.
+        """
+        evaluate = super()._build_manifest_evaluator(spec_id)
+        from .capabilities import detect
+
+        if detect().manifest_evaluator_reentrant:
+            return evaluate
+        shared = evaluate.__self__  # type: ignore[attr-defined]
+
+        def evaluate_alone(manifest: ManifestFile) -> bool:
+            return copy.copy(shared).eval(manifest)
+
+        return evaluate_alone
 
     def _validate_concurrency(self) -> None:
         """Ignore a concurrent append the rewrite never touched, where the library will not.
@@ -358,7 +395,14 @@ class ReplaceCommitter:
         # every commit takes `_ReplaceFiles`, "overwrite" included, because its
         # check is the only thing standing between the rewrite and deleted rows
         # coming back. `_summary` restores whichever label was asked for.
-        needs_subclass = not caps.rewrite_sees_concurrent_deletes or (
+        #
+        # And where the library shares one manifest evaluator between threads
+        # (#313): the stock producer would then refuse a rewrite, now and then,
+        # for files it can see, and only `_ReplaceFiles` judges each manifest
+        # on its own copy.
+        needs_subclass = (
+            not caps.rewrite_sees_concurrent_deletes or not caps.manifest_evaluator_reentrant
+        ) or (
             want_replace
             and not (caps.replace_summary_supported and caps.rewrite_ignores_unrelated_append)
         )
