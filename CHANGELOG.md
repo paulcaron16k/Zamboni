@@ -95,6 +95,27 @@ Two categories beyond the usual set, because this tool deletes files:
 
 ### Added
 
+- **The local engine compacts a table carrying equality deletes** (#11). This
+  needs the maintenance fork from `maintenance/2026-11-30.2`, now pinned, whose
+  scan applies them by the spec's rules:
+  - strictly lower sequence numbers only;
+  - a delete under an unpartitioned spec applies to every spec;
+  - null matches null and NaN matches NaN.
+
+  Compaction writes the surviving rows, and `remove-dangling-deletes` then
+  clears the delete files on every table shape measured. So the local engine
+  declares `clears_equality_deletes: all`, and `zamboni serve`'s pressure check
+  offers it such tables.
+
+  The `equality deletes readable` probe is now behavioural. It reads a table
+  back rather than grepping for the planner's refusal, which could not tell a
+  build that applies the deletes from one that skips them. Stock PyIceberg
+  still refuses them, and there the table is still blocked (exit 3).
+
+  A large global delete costs memory on every file it applies to; the user
+  guide gives the measured numbers. `dangling_delete_policy="block"` now also
+  refuses a table carrying only equality deletes.
+
 - **`zamboni health --engine`, and new keys in its `--json` record** (#300,
   #301).
   - The engine is resolved like every other verb's: the flag, then `engine:`

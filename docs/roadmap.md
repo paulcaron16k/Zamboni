@@ -81,7 +81,7 @@ routes every version-dependent decision through structural probes
 | streaming writes | False | **True** | `_dataframe_to_data_files` now accepts `pa.RecordBatchReader` |
 | manifest predicate pruning | False | **True** | `_OverwriteFiles._existing_manifests` prunes via `manifest_evaluator` |
 | derives delete predicate | False | **True** | established **behaviourally**: an overwrite on a transformed partition kept the right rows. The method name is identical on a candidate that corrupts data and on one that does not, so no name-based check can separate them (ZMBNI-1109) |
-| equality deletes readable | False | **False** | the `NotImplementedError` guard is still there |
+| equality deletes readable | False | **False** | the `NotImplementedError` guard is still there. Still so on stock 0.12.0; the maintenance fork applies them from `maintenance/2026-11-30.2` (#11) |
 | delete manifests writable | False | **False** | `ManifestWriterV2.content()` still returns `DATA`; there is no `ManifestWriterV3` |
 
 **Three of seven flip, all favourably, and the dangerous pair lands together.**

@@ -259,9 +259,10 @@ def _assess(tbl: Table, profile: TableProfile) -> list[Finding]:
                 Severity.BLOCKER,
                 "equality-deletes",
                 f"{profile.equality_delete_files} equality delete file(s) present, and "
-                "this PyIceberg build raises on them during scan planning "
-                "(DataScan._plan_files_local). The rows they remove cannot be "
-                "materialised, so compaction would resurrect deleted rows.",
+                "this PyIceberg build cannot apply them on read (the "
+                "`equality deletes readable` probe; stock PyIceberg refuses them in "
+                "scan planning). The rows they remove cannot be materialised, so "
+                "compaction would resurrect deleted rows.",
             )
         )
 
@@ -291,12 +292,13 @@ def _assess(tbl: Table, profile: TableProfile) -> list[Finding]:
             )
         )
 
-    if profile.position_delete_files:
+    if profile.position_delete_files or profile.equality_delete_files:
         findings.append(
             Finding(
                 Severity.WARNING,
                 "dangling-delete-files",
-                f"{profile.position_delete_files} position delete file(s) will be "
+                f"{profile.position_delete_files} position and "
+                f"{profile.equality_delete_files} equality delete file(s) will be "
                 "left referenced after compaction. Rewritten rows already have the "
                 "deletes applied and the new files carry a higher sequence number, "
                 "so this is correct but adds metadata. Clear it with "

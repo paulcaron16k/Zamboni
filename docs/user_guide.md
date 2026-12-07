@@ -61,7 +61,7 @@ decided by one row of this table.
 | Snapshot expiry | yes | yes³ | yes³ |
 | Orphan-file removal | yes⁴ | yes⁵ | yes⁵ ⁶ |
 | Dangling-delete removal | yes⁷ | **no**⁸ | yes¹³ |
-| Compact a table carrying equality deletes | **no**¹¹ | yes | yes¹² |
+| Compact a table carrying equality deletes | yes¹¹ | yes | yes¹² |
 | Manifest rewriting | yes | yes⁹ | yes |
 | Metadata retention properties | yes | yes¹⁰ | yes |
 | Preview before committing (no `--yes`) | **every operation** | none | orphans and dangling deletes |
@@ -77,14 +77,17 @@ to 7 days, Spark's 24 hours is hard-coded. ⁶ Lists through Hadoop S3A, so it
 needs its own credentials — see [Mode 4](#mode-4-spark-from-cron). ⁷ Splits a partially
 dangling delete manifest (#9); until then it dropped whole delete manifests only. ⁸ No procedure and no side effect achieves it; run this
 one elsewhere. ⁹ No size control. ¹⁰ Translated to Trino's own property names.
-¹¹ PyIceberg cannot read them, so the table is refused (exit 3) rather than
-compacted into one that resurrects deleted rows; the refusal lifts on its own
-when a PyIceberg build can. ¹² Applies them, and removes the delete files
+¹¹ On the maintenance fork this repository pins, which applies them on read
+(#11); compaction, then `remove-dangling-deletes`, clears their files on every
+table (`test_the_local_maintenance_line_applies_and_clears_equality_deletes`).
+Stock PyIceberg refuses them in scan planning, so there the table is refused
+(exit 3) rather than compacted into one that resurrects deleted rows. ¹² Applies them, and removes the delete files
 except on a table whose only partition spec is unpartitioned, where Iceberg's
 dangling-delete removal skips the table. Zamboni's own `remove-dangling-deletes`,
 which runs after compaction, removes them there (#305). `zamboni serve`'s
 pressure check therefore offers such a table to Trino always, and to Spark
-always where the installed PyIceberg can run that removal (#300, #301, #305).
+always where the installed PyIceberg can run that removal (#300, #301, #305),
+and to the local engine wherever it reads equality deletes (¹¹, #11).
 Measured on the dev stack (`test_trino_compaction_applies_equality_deletes`,
 `test_spark_compaction_applies_equality_deletes`,
 `test_spark_maintenance_clears_equality_deletes`). ¹³ Compaction drops
@@ -1370,6 +1373,27 @@ own cgroup, not the tree, and a pod's limit can sit above the container's.
 sets it per worker from its pool plan, because several workers sharing one
 limit would otherwise each plan for 80% of the whole.
 
+
+### Memory: a large global equality delete
+
+An equality delete is applied by value. Its keys are held in memory, then
+matched against every file it applies to, so its cost grows with the number of
+keys, not with the table. A *global* one, written under an unpartitioned spec,
+applies to every file. Measured 2026-11-30 on the maintenance fork
+(`maintenance/2026-11-30.2`), Python 3.13: a 2,000,000-row, 10-file unpartitioned
+table, one compaction per process, two runs each. RSS growth is during the
+compaction alone:
+
+| Global delete keys | RSS growth | Arrow pool peak |
+|---|---|---|
+| none | 82-85 MiB | 94 MiB |
+| 1,000 | 114-146 MiB | 104-107 MiB |
+| 100,000 | 254 MiB | 122-127 MiB |
+| 1,000,000 | 572-645 MiB | 526-533 MiB |
+
+A delete scoped to one partition costs the same, but only for that partition's
+files. The CHUNKED path reads one file per `ArrowScan`, so it re-reads a delete
+file for each file it applies to: that costs reads, not memory.
 ### Who bin-packs a chunked rewrite (`streaming_writes`)
 
 For an **unpartitioned** CHUNKED rewrite there are two ways to turn the record
@@ -1714,11 +1738,13 @@ deleting every live file. Expiry answers to the clock, not to writes.
   cheaper than the compaction ceiling above and rarely the binding constraint.
 - **It is single-machine and single-process.** No amount of configuration turns
   it into a cluster. Throughput is one host's disk and CPU.
-- **Equality deletes block compaction.** PyIceberg cannot read them, so a table
-  carrying them is refused rather than compacted into something that resurrects
-  deleted rows. Merge-on-read tables written by Flink are the usual source. This
-  is a refusal, not a failure — exit code 3. The Trino and Spark engines compact
-  such tables; see [what each engine can do](#what-each-engine-can-actually-do).
+- **Equality deletes block compaction on stock PyIceberg.** It cannot read them,
+  so a table carrying them is refused rather than compacted into something that
+  resurrects deleted rows — exit code 3, a refusal, not a failure. The
+  maintenance fork this repository pins reads them (#11), and there they are
+  applied. Merge-on-read tables written by Flink are the usual source. The Trino
+  and Spark engines compact such tables on any build; see
+  [what each engine can do](#what-each-engine-can-actually-do).
 - **Orphan removal needs a bucket listing.** A remote-signing catalog refuses
   `ListObjectsV2`, so `remove-orphans` cannot run at all and `expire` will commit
   while freeing nothing. Check this *before* your first run; it looks perfectly

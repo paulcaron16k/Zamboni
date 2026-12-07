@@ -174,7 +174,8 @@ candidate is tested as it appears; the supported range widens when one passes.
 > is testing for genuinely holds, `manifest_pruning_is_safe` comes out `False`,
 > and Zamboni refuses to run at all on a fixed 0.12. It fails *safe* -- refusing
 > rather than risking double-counted rows -- but it is wrong, and it is the same
-> class of bug as the one `_guard_anywhere_in_scan_planning` was written to fix:
+> class of bug as the one `_guard_anywhere_in_scan_planning` was written to fix (a grep
+> since replaced by a behavioural probe, #11):
 > a probe keyed on one symbol that upstream renamed. **Fixed in ZMBNI-1109:** the
 > pruning question is now settled by running an overwrite on a transformed
 > partition and counting the survivors, because no symbol's presence can answer

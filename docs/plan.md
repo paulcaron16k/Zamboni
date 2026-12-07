@@ -143,7 +143,7 @@ test stops existing, so this table cannot rot silently.
 | FR-6.6 | A concurrent write is refused, not lost | `test_a_concurrent_commit_touching_our_files_is_still_refused`, `test_an_unrelated_concurrent_commit_no_longer_refuses_the_rewrite`, `test_a_rewrite_is_refused_when_a_delete_for_its_files_landed_meanwhile` |
 | FR-6.7 | A row-count mismatch aborts before committing | `test_row_count_mismatch_aborts_before_commit` |
 | FR-6.8 | Format version 1 is blocked | `test_format_version_1_is_blocked` |
-| FR-6.9 | Capabilities are probed, not inferred from a version | `test_probes_the_installed_build`, `test_equality_delete_blocker_follows_the_capability` |
+| FR-6.9 | Capabilities are probed, not inferred from a version | `test_probes_the_installed_build`, `test_equality_delete_blocker_follows_the_capability`, `test_the_probe_is_false_where_deletes_are_planned_but_not_applied` |
 
 ### FR-7 — Reclaiming storage
 
