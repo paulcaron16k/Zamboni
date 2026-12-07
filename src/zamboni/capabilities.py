@@ -87,6 +87,15 @@ Python 3.13, three processes, calling it directly twice: on the fork at
 compaction blocker on a build that would write a table's rows without its
 equality deletes; a wrong False keeps refusing a table it could compact.
 
+``manifest_evaluator_reentrant`` (#313) judges two in-memory manifests and
+touches no table. Measured 2026-12-07, Python 3.13, calling it directly twice
+per process: on the fork at ``maintenance/2026-12-07``, 281-374 ms first (the
+``pyiceberg`` imports included; three processes), then 0.34-0.36 ms; on stock
+0.12.0 in a clean venv, 885 ms first, then 0.26 ms (one process). A wrong True
+stands ``_ReplaceFiles``' copy down on a build that shares the evaluator, so a
+rewrite is now and then refused (exit 3, nothing written); a wrong False makes
+one shallow copy per manifest beside a library that needs none.
+
 ``detect()`` is **330 ms** cold, and since ZMBNI-88 that is paid once per
 install rather than once per process, so the cost argument that once justified
 leaving a probe structural has largely expired.
@@ -255,6 +264,17 @@ class PyIcebergCapabilities:
     #: ``_ReplaceFiles``' own check (#318).
     rewrite_sees_concurrent_deletes: bool
 
+    #: One manifest evaluator judges each manifest by its own partition
+    #: bounds while it is shared with another judgment. Established by judging
+    #: a second manifest on the same evaluator from inside the first one's
+    #: first predicate leaf -- what another thread on ``_deleted_entries``'
+    #: pool does -- and checking the first is still kept. False on stock 0.12.0
+    #: and on fork tags before ``maintenance/2026-12-07``, whose
+    #: ``_ManifestEvalVisitor.eval`` stores the bounds on the shared instance
+    #: (apache/iceberg-python#4031); True on the fork from then, which carries
+    #: #4064. False runs ``_ReplaceFiles``' own evaluator (#313).
+    manifest_evaluator_reentrant: bool
+
     #: Every S3 filesystem PyIceberg builds is signed by its own request signer,
     #: and keeps it when s3fs recreates the client. Established by building two
     #: with different sign endpoints and presigning a request through each, not
@@ -362,6 +382,7 @@ PROBE_LABELS: tuple[tuple[str, str], ...] = (
     ("delete manifests writable", "delete_manifests_writable"),
     ("rewrites keep manifest content", "rewrites_keep_manifest_content"),
     ("rewrite sees concurrent deletes", "rewrite_sees_concurrent_deletes"),
+    ("manifest evaluator reentrant", "manifest_evaluator_reentrant"),
     ("S3 signer registered once", "s3_signer_registered_once"),
     ("S3 signing overlaps", "s3_signing_overlaps"),
     ("library string bounds encodable", "string_upper_bounds_encodable"),
@@ -460,6 +481,7 @@ def _probe() -> Probed:
     # it rewrites, so the table-level probe runs only where the writer probe held.
     keeps_content = _rewrites_keep_manifest_content() if delete_manifests is True else False
     sees_deletes = _rewrite_sees_concurrent_deletes()
+    reentrant = _manifest_evaluator_reentrant()
     eq_readable = _equality_deletes_readable()
     signs_once = _s3_signer_registered_once()
     signing_overlaps = _s3_signing_overlaps()
@@ -472,6 +494,7 @@ def _probe() -> Probed:
             ("delete-manifest probe", delete_manifests),
             ("manifest-content probe", keeps_content),
             ("concurrent-delete probe", sees_deletes),
+            ("shared-evaluator probe", reentrant),
             ("equality-delete probe", eq_readable),
             ("S3 signer probe", signs_once),
             ("S3 signing-overlap probe", signing_overlaps),
@@ -518,6 +541,11 @@ def _probe() -> Probed:
         # written); standing it down on a build nobody observed would let a
         # rewrite commit over a delete and bring its rows back (#318).
         rewrite_sees_concurrent_deletes=sees_deletes is True,
+        # Unknown -> assume NOT, so `_ReplaceFiles` judges each manifest on a
+        # copy of the evaluator. That is correct on every build and costs one
+        # shallow copy per manifest; standing it down on a build nobody
+        # observed would let a rewrite be refused for files it can see (#313).
+        manifest_evaluator_reentrant=reentrant is True,
         # Unknown -> assume NOT, so the mirror installs. On a library that does
         # sign once it is redundant but correct; standing down on one that does
         # not would bring back unsigned requests and the last table loaded
@@ -976,6 +1004,77 @@ def _rewrite_sees_concurrent_deletes() -> bool | CouldNotRun:
             return False
     except Exception as exc:  # pragma: no cover - any failure means "could not establish"
         logger.debug("concurrent-delete behavioural probe did not complete", exc_info=True)
+        return CouldNotRun.from_exception(exc)
+
+
+def _manifest_evaluator_reentrant() -> bool | CouldNotRun:
+    """Does a shared manifest evaluator judge each manifest by its own bounds?
+
+    ``_OverwriteFiles._deleted_entries`` builds one evaluator per spec and calls
+    it from the ``ExecutorFactory`` pool. On 0.12.0 ``_ManifestEvalVisitor.eval``
+    stores the manifest's partition summaries on the instance and then visits
+    the predicate, so a thread switch between the two judges one manifest by
+    another's bounds; when the misjudged one holds a file being replaced, the
+    commit is refused with "Missing required files to delete" (#313,
+    apache/iceberg-python#4031).
+
+    That interleaving is reproduced here on one thread, deterministically. An
+    evaluator is built with the library's ``manifest_evaluator`` for
+    ``k == 1``, and its visitor's class is swapped for a subclass whose first
+    ``visit_equal`` judges a manifest bounded ``[2, 2]`` through the *same*
+    shared evaluator before carrying on. True only if the ``[1, 1]`` manifest
+    is still kept and the ``[2, 2]`` one skipped. On 0.12.0 the inner call
+    overwrites the bounds the outer one is about to read, and the ``[1, 1]``
+    manifest is skipped. A build that fixes this some other way, such as an
+    evaluator per thread, answers False here, and the mirror then runs beside
+    it, redundant but correct.
+
+    No table and no I/O: two in-memory ``ManifestFile`` records and one
+    expression. Its cost is in the module docstring.
+    """
+    try:
+        from pyiceberg.conversions import to_bytes
+        from pyiceberg.expressions import EqualTo, Reference
+        from pyiceberg.expressions.visitors import manifest_evaluator
+        from pyiceberg.manifest import ManifestFile, PartitionFieldSummary
+        from pyiceberg.partitioning import PartitionField, PartitionSpec
+        from pyiceberg.schema import Schema
+        from pyiceberg.transforms import IdentityTransform
+        from pyiceberg.types import IntegerType, NestedField
+
+        schema = Schema(NestedField(1, "k", IntegerType(), required=False))
+        spec = PartitionSpec(
+            PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="k")
+        )
+
+        def bounded(value: int) -> ManifestFile:
+            bound = to_bytes(IntegerType(), value)
+            summary = PartitionFieldSummary.from_args(
+                contains_null=False, contains_nan=None, lower_bound=bound, upper_bound=bound
+            )
+            return ManifestFile.from_args(manifest_path=f"probe-{value}", partitions=[summary])
+
+        holds, other = bounded(1), bounded(2)
+        evaluate = manifest_evaluator(spec, schema, EqualTo(Reference("k"), 1))
+        visitor = evaluate.__self__  # type: ignore[attr-defined]
+        interrupted: list[bool] = []
+        inner: list[bool] = []
+
+        class _Interrupted(type(visitor)):  # type: ignore[misc]
+            def visit_equal(self, term, literal):
+                if not interrupted:
+                    # Another thread, judging `other` on the shared evaluator,
+                    # between this judgment's store and its first read. Flagged
+                    # first, so the inner judgment's own leaf does not recurse.
+                    interrupted.append(True)
+                    inner.append(evaluate(other))
+                return super().visit_equal(term, literal)
+
+        visitor.__class__ = _Interrupted
+        kept = evaluate(holds)
+        return kept is True and inner == [False]
+    except Exception as exc:  # pragma: no cover - any failure means "could not establish"
+        logger.debug("shared-evaluator behavioural probe did not complete", exc_info=True)
         return CouldNotRun.from_exception(exc)
 
 

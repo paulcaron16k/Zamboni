@@ -227,6 +227,30 @@ Two categories beyond the usual set, because this tool deletes files:
 
 ### Fixed
 
+- **A rewrite is no longer refused, now and then, with "Missing required
+  files to delete" for files that are live** (#313). Compaction and partition
+  evolution commit through an overwrite whose delete planning judges the
+  table's manifests on PyIceberg's thread pool. It uses one manifest
+  evaluator per partition spec, which on 0.12.0 keeps the manifest it is
+  judging on itself. A thread switch at the wrong moment judged one
+  manifest by another's partition bounds, and skipped one that held a file
+  being replaced.
+  - **What it did.** The commit was refused and its work thrown away. No
+    snapshot was written, so nothing in the table changed and nothing was
+    lost.
+  - **When.** Only with more than one manifest, and only when a manifest
+    holding a replaced file was judged alongside one that held none. On a
+    partitioned table that is when only some partitions are compacted.
+    Zamboni's suite hit it once (2026-11-25), and
+    apache/iceberg-python#4031 reports about 1 in 700 overwrites on
+    production tables.
+  - **Fix.** The maintenance fork carries upstream's approved but unmerged
+    fix, apache/iceberg-python#4064, in `maintenance/2026-12-07`, now
+    pinned. On stock PyIceberg and older fork tags, `_ReplaceFiles` judges
+    each manifest on its own copy of the evaluator, gated on a new probe,
+    `manifest evaluator reentrant`. On those builds every commit goes
+    through `_ReplaceFiles`, including with `snapshot_operation="overwrite"`.
+
 - **`remove-dangling-deletes` records a removed delete file in a delete
   manifest, under the snapshot that removed it** (#315). The entry recording
   the removal sat in a manifest labelled `data`, which the spec reserves for

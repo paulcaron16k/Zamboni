@@ -84,6 +84,7 @@ def _caps(**overrides) -> PyIcebergCapabilities:
         "delete_manifests_writable": False,
         "rewrites_keep_manifest_content": False,
         "rewrite_sees_concurrent_deletes": False,
+        "manifest_evaluator_reentrant": False,
         "s3_signer_registered_once": False,
         "s3_signing_overlaps": False,
         "string_upper_bounds_encodable": False,
@@ -307,6 +308,47 @@ def test_the_concurrent_delete_probe_defaults_to_running_the_check(monkeypatch, 
     assert probed.capabilities.rewrite_sees_concurrent_deletes is declared
     if declared is False and not isinstance(answer, bool):
         assert any(line.startswith("concurrent-delete probe:") for line in probed.unobserved)
+
+
+def test_the_shared_evaluator_probe_answers_for_the_expected_build():
+    """Fork from `maintenance/2026-12-07`: each manifest judged by its own
+    bounds. Stock 0.12.0: judged by the last one stored (#313).
+
+    Declared by the environment, so a leg that resolved the wrong PyIceberg
+    fails here. A wrong True is caught behaviourally too: test_evolution's
+    "library" case forces the interleaving through a real compaction with
+    `_ReplaceFiles`' copy stood down.
+    """
+    from tests.conftest import library_honours_spec_expected
+    from zamboni import capabilities
+
+    fork = library_honours_spec_expected()
+    assert detect().manifest_evaluator_reentrant is fork, (
+        "the maintenance fork carries apache/iceberg-python#4064, so a shared manifest "
+        "evaluator judges each manifest by its own bounds (#313); stock 0.12.0 keeps "
+        "them on the instance. This build answered the other way -- check which "
+        "PyIceberg the leg resolved, and that the fork pin carries the fix."
+    )
+    assert capabilities._manifest_evaluator_reentrant() is fork
+
+
+@pytest.mark.parametrize(
+    ("answer", "declared"),
+    [(True, True), (False, False), ("could-not-run", False)],
+)
+def test_the_shared_evaluator_probe_defaults_to_copying(monkeypatch, answer, declared):
+    """Unknown means False: a copy per manifest is correct on every build."""
+    from zamboni import capabilities
+
+    if answer == "could-not-run":
+        answer = capabilities.CouldNotRun(why="RuntimeError: probe failed")
+    monkeypatch.setattr(capabilities, "_manifest_evaluator_reentrant", lambda: answer)
+
+    probed = capabilities._probe()
+
+    assert probed.capabilities.manifest_evaluator_reentrant is declared
+    if declared is False and not isinstance(answer, bool):
+        assert any(line.startswith("shared-evaluator probe:") for line in probed.unobserved)
 
 
 def test_the_manifest_content_probe_is_not_run_where_no_delete_manifest_can_be_written(

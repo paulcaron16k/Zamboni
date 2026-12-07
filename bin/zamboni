@@ -35,7 +35,7 @@
 #     "pydantic-core==2.46.4",
 #     "pydantic==2.13.4",
 #     "pygments==2.20.0",
-#     "pyiceberg @ git+https://github.com/paulcaron16k/iceberg-python.git@37eecdd21165ca7a3bbcfd5829508fb39012a206",
+#     "pyiceberg @ git+https://github.com/paulcaron16k/iceberg-python.git@e4c74f983879eae979e8d6ac04196062cac1e545",
 #     "pyiceberg-core==0.10.1",
 #     "pyparsing==3.3.2",
 #     "pyroaring==1.1.0",
